@@ -135,24 +135,11 @@ fn hook_fixture() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let dylib_abs = std::fs::canonicalize(&dylib).unwrap();
 
     // Locate the harness binary BEFORE spawning the daemon, so an early
-    // soft-skip doesn't leak a child process. assert_cmd 2.2.2 only resolves
-    // CARGO_BIN_EXE_<name> for binaries in the same package; the harness
-    // lives in a sibling crate, so we walk up from the running test binary
-    // to the workspace target dir and locate it.
+    // soft-skip doesn't leak a child process. It lives in a sibling crate, so
+    // cargo sets no CARGO_BIN_EXE_ for it here: take it from the directory
+    // of the `smeltr` binary (see `common::sibling_of_smeltr`).
     let harness = {
-        let exe = std::env::current_exe().expect("test exe path");
-        let mut dir = exe.parent().expect("test exe parent").to_path_buf();
-        while dir.file_name().is_some_and(|n| n != "target") {
-            if !dir.pop() {
-                panic!("could not find workspace target/ above {}", exe.display());
-            }
-        }
-        let profile = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        let candidate = dir.join(profile).join("smeltr-metal-harness");
+        let candidate = common::sibling_of_smeltr("smeltr-metal-harness");
         if !candidate.exists() {
             eprintln!(
                 "smeltr-metal-harness binary not found at {} — soft-skipping. \
