@@ -10,14 +10,27 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Where assert_cmd/cargo put the compiled `smeltrd` next to the test binary.
+/// The compiled `smeltrd`, next to the `smeltr` binary cargo built for these
+/// tests.
+///
+/// `smeltrd` belongs to a sibling package, so cargo sets no
+/// `CARGO_BIN_EXE_smeltrd` here; `CARGO_BIN_EXE_smeltr` is the one path cargo
+/// hands us, and both binaries land in the same artifact directory. Do not
+/// derive the path from the running test executable: cargo 1.100 moved test
+/// executables from `target/<profile>/deps/` to
+/// `target/<profile>/build/<pkg>/<hash>/out/`, and every daemon-backed test
+/// failed with `spawn smeltrd: NotFound`.
 pub fn smeltrd_path() -> PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop(); // drop test name
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("smeltrd")
+    sibling_of_smeltr("smeltrd")
+}
+
+/// A workspace binary from another package, by name, in the directory holding
+/// the `smeltr` binary under test.
+pub fn sibling_of_smeltr(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_smeltr"))
+        .parent()
+        .expect("CARGO_BIN_EXE_smeltr has a parent directory")
+        .join(name)
 }
 
 /// Generous, condition-based wait: returns as soon as the socket exists.
