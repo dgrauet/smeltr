@@ -10,7 +10,7 @@ const GPU_NOW_WINDOW_NS: u64 = 5_000_000_000;
 /// Command buffers tracked at once. Far above any real queue depth; only a
 /// stream that loses completions gets there.
 const OPEN_CBS_CAP: usize = 4_096;
-/// Top-level scopes open at once, and children open under one of them.
+/// Top-level scopes open at once.
 const OPEN_SCOPES_CAP: usize = 256;
 const MARKS_CAP: usize = 1_024;
 
@@ -36,7 +36,9 @@ pub struct ScopeSegment {
 pub struct StepCard {
     /// The most recently opened top-level scope still open.
     pub scope: Option<String>,
-    /// Its most recently opened direct child still open.
+    /// The direct child it entered most recently — returned or not: a
+    /// module call returns in milliseconds, before the GPU runs what it
+    /// built, so the pass it started is still the one under way.
     pub child: Option<String>,
     /// How many direct children of that name the scope has entered so far,
     /// this one included. No event carries a total.
@@ -221,20 +223,14 @@ fn share_permille(part: u128, whole: u128) -> u16 {
 }
 
 #[derive(Debug, Clone)]
-struct OpenChild {
-    call_id: u64,
-    name: String,
-    occurrence: u32,
-}
-
-#[derive(Debug, Clone)]
 struct OpenScope {
     call_id: u64,
     name: String,
     start_ns: u64,
     /// Direct children entered so far, by name.
     entered: HashMap<String, u32>,
-    open_children: Vec<OpenChild>,
+    /// The direct child entered most recently, and which pass it was.
+    last_child: Option<(String, u32)>,
 }
 
 /// Top-level scopes and their direct children. A scope closes the call its
@@ -262,7 +258,7 @@ impl Scopes {
                     name: name.to_string(),
                     start_ns: ts,
                     entered: HashMap::new(),
-                    open_children: Vec::new(),
+                    last_child: None,
                 });
             }
             Some(parent) => {
@@ -271,34 +267,17 @@ impl Scopes {
                 };
                 let count = scope.entered.entry(name.to_string()).or_insert(0);
                 *count = count.saturating_add(1);
-                let occurrence = *count;
-                if scope.open_children.len() >= OPEN_SCOPES_CAP {
-                    scope.open_children.remove(0);
-                }
-                scope.open_children.push(OpenChild {
-                    call_id,
-                    name: name.to_string(),
-                    occurrence,
-                });
+                scope.last_child = Some((name.to_string(), *count));
             }
         }
     }
 
     pub(super) fn returned(&mut self, call_id: u64, ts: u64) {
+        // Only top-level scopes are tracked as open; any other call id
+        // (a child, a deeper frame, an unknown one) closes nothing.
         if let Some(i) = self.open.iter().position(|s| s.call_id == call_id) {
             let scope = self.open.remove(i);
             self.close(scope, ts);
-            return;
-        }
-        for scope in &mut self.open {
-            if let Some(i) = scope
-                .open_children
-                .iter()
-                .position(|c| c.call_id == call_id)
-            {
-                scope.open_children.remove(i);
-                return;
-            }
         }
     }
 
@@ -323,11 +302,11 @@ impl Scopes {
 
     pub(super) fn step(&self) -> StepCard {
         let scope = self.open.last();
-        let child = scope.and_then(|s| s.open_children.last());
+        let child = scope.and_then(|s| s.last_child.as_ref());
         StepCard {
             scope: scope.map(|s| s.name.clone()),
-            child: child.map(|c| c.name.clone()),
-            child_occurrence: child.map(|c| c.occurrence),
+            child: child.map(|(name, _)| name.clone()),
+            child_occurrence: child.map(|(_, occurrence)| *occurrence),
             last_closed: self.last_closed.clone(),
         }
     }

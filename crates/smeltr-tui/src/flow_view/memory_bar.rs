@@ -152,7 +152,9 @@ fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
     }
     if let Some(rest) = mem.process_rest_bytes {
         spans.push(chip(palette.process_rest()));
-        spans.push(Span::raw(format!("process {}  ", binary_bytes(rest))));
+        // `~`: the footprint minus the buffers, which assumes every buffer
+        // byte is resident; an untouched buffer is not.
+        spans.push(Span::raw(format!("process~ {}  ", binary_bytes(rest))));
     }
     match mem.other_bytes {
         Some(other) => {

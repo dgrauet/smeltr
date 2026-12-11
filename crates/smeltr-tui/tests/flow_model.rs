@@ -357,6 +357,25 @@ fn step_card_names_the_scope_and_counts_repeated_children() {
 }
 
 #[test]
+fn the_step_card_keeps_the_pass_after_the_module_call_returns() {
+    // A module call returns in milliseconds, before the GPU runs what it
+    // built: the pass it started is still the one under way.
+    let mut m = FlowModel::new(None);
+    m.ingest(&entered(1, 100, None, "denoise"));
+    for i in 0..5u64 {
+        m.ingest(&entered(10 + i * 10, 200 + i, Some(100), "UNet"));
+        m.ingest(&returned(11 + i * 10, 200 + i));
+    }
+    let step = m.step();
+    assert_eq!(step.child.as_deref(), Some("UNet"));
+    assert_eq!(step.child_occurrence, Some(5));
+    // A new top-level scope starts with no pass of its own.
+    m.ingest(&returned(100, 100));
+    m.ingest(&entered(101, 300, None, "decode"));
+    assert_eq!((m.step().child, m.step().child_occurrence), (None, None));
+}
+
+#[test]
 fn children_are_counted_per_name_and_grandchildren_are_not_children() {
     let mut m = FlowModel::new(None);
     m.ingest(&entered(1, 100, None, "pipeline"));

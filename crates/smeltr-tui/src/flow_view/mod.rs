@@ -80,12 +80,15 @@ fn time_range(model: &FlowModel, ctx: FlowCtx) -> TimeRange {
             }
         }
         None => {
+            // Timestamps count from the start of the recording: a young
+            // one spans less than the window, and the label says how much.
             let now = model.now_ns();
+            let from_ns = now.saturating_sub(LIVE_WINDOW_NS);
             TimeRange {
-                from_ns: now.saturating_sub(LIVE_WINDOW_NS),
+                from_ns,
                 to_ns: now.max(1),
                 cursor_ns: now,
-                start_label: format!("-{}", mmss(LIVE_WINDOW_NS)),
+                start_label: format!("-{}", mmss(now - from_ns)),
                 cursor_label: "now".to_string(),
             }
         }

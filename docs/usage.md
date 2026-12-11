@@ -155,7 +155,8 @@ scopes        load───┤ denoise──────────────
   Then come the rest of the traced process, the rest of the machine, and free memory.
   `▼` marks the GPU budget (`recommendedMaxWorkingSetSize`).
 - **`~` marks an estimate.** Buffers carry no label: "long-lived" and "working" are
-  inferred from how long a buffer has been alive, not measured.
+  inferred from how long a buffer has been alive, not measured. `process~` is the
+  process footprint minus its buffers, which assumes every buffer byte is resident.
 - **The cache bracket gives a size, not a place.** MLX's reusable cache lives inside the
   buffers, but which buffers it holds is not recorded.
 - **`other ?` and a striped tail** mean the session holds no system-wide memory sample
@@ -168,8 +169,10 @@ scopes        load───┤ denoise──────────────
 - **Lanes** — device memory against the GPU budget (dashed line), GPU occupancy, and
   top-level scopes, over the last two minutes in live mode or the whole session in
   replay (the `▾` cursor follows the scrub position). `▏` on the ruler is a mark.
-- **Step card** (last line) — the scope the program is in, its current child, and which
-  pass of that child this is. No event carries a total, so none is shown. Module calls
+- **Step card** (last line) — the scope the program is in, the child module it entered
+  most recently, and which pass of that child this is (a module call returns before the
+  GPU runs what it built, so the pass stays shown after the call returned). No event
+  carries a total, so none is shown. Module calls
   return before the GPU runs what they built, so without explicit `smeltr.scope(...)`
   blocks the card mostly reads `no scope open · last: <module>` and the scope lane shows
   short ticks, each named in the gap after it.

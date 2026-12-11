@@ -113,7 +113,7 @@ fn memory_box_shows_title_labels_and_the_estimated_marks() {
     assert!(out.contains("48 % of GPU budget"), "{out}"); // 12 of 25 GiB
     assert!(out.contains("long-lived~ 8.00 GiB"), "{out}");
     assert!(out.contains("working~ 4.00 GiB"), "{out}");
-    assert!(out.contains("process 2.00 GiB"), "{out}");
+    assert!(out.contains("process~ 2.00 GiB"), "{out}");
     assert!(out.contains("other 4.00 GiB"), "{out}");
     assert!(out.contains("3.00 GiB reusable (MLX cache)"), "{out}");
     assert!(out.contains('▼'), "{out}");
@@ -595,6 +595,23 @@ fn replay_cursor_sits_at_the_scrub_position_and_live_cursor_at_now() {
     let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
     assert!(dump(&buf).contains("now"), "{}", dump(&buf));
     assert!(cursor_column(&buf) >= 118);
+}
+
+#[test]
+fn a_live_recording_younger_than_the_window_is_labelled_with_its_own_age() {
+    // Timestamps count from the start of the recording: 60 s in, the lanes
+    // span one minute, not the two the window allows.
+    let mut live = FlowSet::new(FollowMode::Live, None);
+    for e in sample_session() {
+        live.ingest(&e);
+    }
+    let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(out.contains("-01:00") && !out.contains("-02:00"), "{out}");
+    // Past the window, it is the window.
+    live.ingest(&mark(500 * SEC, "later"));
+    let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
+    assert!(dump(&buf).contains("-02:00"), "{}", dump(&buf));
 }
 
 #[test]
