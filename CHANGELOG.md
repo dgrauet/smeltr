@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.2](https://github.com/dgrauet/smeltr/compare/v0.31.1...v0.31.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cli:** locate smeltrd in tests without assuming the target layout ([#328](https://github.com/dgrauet/smeltr/issues/328)) ([9258af8](https://github.com/dgrauet/smeltr/commit/9258af833702ade23b13329439fb426f48059876))
+
 ## [0.31.1](https://github.com/dgrauet/smeltr/compare/v0.31.0...v0.31.1) (2026-11-09)
 
 
