@@ -10,10 +10,12 @@
 //! scope windows of `smeltr_analyzer::windows` and their grace tail.
 
 mod activity;
+mod follow;
 mod memory;
 mod series;
 
 pub use activity::{GpuNow, OpenedFile, ScopeSegment, StepCard};
+pub use follow::{FlowSet, FollowMode};
 pub use series::{Merge, Series};
 
 pub use memory::{MemoryMap, Role, Scale, Tile};
@@ -40,6 +42,8 @@ pub const SERIES_MAX_BUCKETS: usize = 16_384;
 pub const SCOPE_SEGMENTS_CAP: usize = 4_096;
 /// Model files kept for the files box (the most recent ones).
 pub const OPENED_FILES_CAP: usize = 64;
+/// Recordings a `FlowSet` keeps at once.
+pub const MAX_MODELS: usize = 4;
 
 /// The lanes of the flow view over a time range, one value per column.
 #[derive(Debug, Clone, PartialEq)]

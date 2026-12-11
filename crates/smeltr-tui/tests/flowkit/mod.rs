@@ -95,9 +95,13 @@ pub fn mlx_poll(ts: u64, active: u64, cache: u64) -> Event {
 }
 
 pub fn footprint(ts: u64, pid: u32, bytes: u64) -> Event {
+    footprint_in(S, ts, pid, bytes)
+}
+
+pub fn footprint_in(session: Uuid, ts: u64, pid: u32, bytes: u64) -> Event {
     ev(
         ts,
-        S,
+        session,
         Source::Proc,
         Some(pid),
         Payload::ProcFootprint {
@@ -208,6 +212,48 @@ pub fn mark(ts: u64, label: &str) -> Event {
         Payload::Mark {
             label: label.into(),
             fields: Default::default(),
+        },
+    )
+}
+
+/// `pid` is `Some` for a recording (`smeltr record`), `None` for the
+/// daemon's ambient session.
+pub fn started(ts: u64, session: Uuid, pid: Option<u32>) -> Event {
+    ev(
+        ts,
+        session,
+        Source::System,
+        pid,
+        Payload::SessionStarted { wall_unix_ns: ts },
+    )
+}
+
+pub fn ended(ts: u64, session: Uuid) -> Event {
+    ev(
+        ts,
+        session,
+        Source::System,
+        None,
+        Payload::SessionEnded {
+            wall_unix_ns: ts,
+            reason: "test".into(),
+        },
+    )
+}
+
+/// A system memory sample, as the global probe emits it: ambient session.
+pub fn vm(ts: u64, wired: u64, active: u64, compressed: u64) -> Event {
+    ev(
+        ts,
+        Uuid::from_u128(1),
+        Source::Vm,
+        None,
+        Payload::VmSample {
+            wired_bytes: wired,
+            active_bytes: active,
+            compressed_bytes: compressed,
+            swap_used_bytes: 0,
+            page_outs_per_sec: 0.0,
         },
     )
 }

@@ -4,9 +4,10 @@ mod flowkit;
 
 use flowkit::*;
 use smeltr_tui::flow::{
-    FlowModel, GpuNow, MemoryMap, OpenedFile, Role, Scale, ScopeSegment, StepCard,
-    FOOTPRINT_STALE_NS, LONG_LIVED_NS, OPENED_FILES_CAP, SCOPE_SEGMENTS_CAP,
+    FlowModel, FlowSet, FollowMode, GpuNow, MemoryMap, OpenedFile, Role, Scale, ScopeSegment,
+    StepCard, FOOTPRINT_STALE_NS, LONG_LIVED_NS, MAX_MODELS, OPENED_FILES_CAP, SCOPE_SEGMENTS_CAP,
 };
+use uuid::Uuid;
 
 fn ids(mem: &MemoryMap) -> Vec<u64> {
     mem.tiles.iter().map(|t| t.buffer_id).collect()
@@ -460,4 +461,186 @@ fn scopes_never_returned_do_not_grow_without_bound() {
 #[test]
 fn span_is_none_until_the_first_event() {
     assert_eq!(FlowModel::new(None).span_ns(), None);
+}
+
+// ---- which recording the view follows ----
+
+const AMBIENT: Uuid = Uuid::from_u128(1);
+const A: Uuid = Uuid::from_u128(2);
+const B: Uuid = Uuid::from_u128(3);
+
+#[test]
+fn live_follows_the_most_recent_recording_and_ignores_the_ambient_session() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&started(0, AMBIENT, None));
+    assert!(set.followed().is_none());
+    assert_eq!(set.recordings(), 0);
+    set.ingest(&started(1, A, Some(100)));
+    assert_eq!(
+        (set.followed_id(), set.followed_index()),
+        (Some(A), Some(0))
+    );
+    set.ingest(&started(2, B, Some(200)));
+    assert_eq!((set.followed_id(), set.recordings()), (Some(B), 2));
+    assert_eq!(set.followed_index(), Some(1));
+}
+
+#[test]
+fn events_reach_only_the_model_of_their_own_recording() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&started(1, A, Some(100)));
+    set.ingest(&started(2, B, Some(200)));
+    set.ingest(&alloc_in(A, 3, 1, 64 * MIB));
+    assert_eq!(set.followed().unwrap().memory().buffers_bytes, 0); // B
+    set.cycle();
+    assert_eq!(set.followed().unwrap().memory().buffers_bytes, 64 * MIB); // A
+}
+
+#[test]
+fn an_ended_recording_stays_on_screen_until_another_starts() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&started(1, A, Some(100)));
+    set.ingest(&alloc_in(A, 2, 1, 64 * MIB));
+    assert!(!set.followed_ended());
+    set.ingest(&ended(3, A));
+    assert_eq!(set.followed_id(), Some(A));
+    assert!(set.followed_ended());
+    assert_eq!(set.followed().unwrap().memory().buffers_bytes, 64 * MIB);
+    set.ingest(&started(4, B, Some(200)));
+    assert_eq!(set.followed_id(), Some(B));
+    assert!(!set.followed_ended());
+}
+
+#[test]
+fn attaching_mid_run_detects_the_recording_from_hook_events() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&alloc_in(A, 5, 1, 64 * MIB)); // no SessionStarted seen
+    assert_eq!(set.followed_id(), Some(A));
+    assert_eq!(set.followed().unwrap().memory().buffers_bytes, 64 * MIB);
+}
+
+#[test]
+fn ambient_system_events_never_create_a_recording() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&vm(1, GIB, GIB, 0));
+    set.ingest(&ev(
+        2,
+        AMBIENT,
+        smeltr_core::event::Source::Mark,
+        None,
+        smeltr_core::event::Payload::Mark {
+            label: "x".into(),
+            fields: Default::default(),
+        },
+    ));
+    assert_eq!(set.recordings(), 0);
+    assert!(!set.followed_ended());
+}
+
+#[test]
+fn cycle_walks_the_kept_recordings_and_wraps() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&started(1, A, Some(1)));
+    set.ingest(&started(2, B, Some(2)));
+    set.cycle();
+    assert_eq!(set.followed_id(), Some(A));
+    set.cycle();
+    assert_eq!(set.followed_id(), Some(B));
+    FlowSet::new(FollowMode::Live, None).cycle(); // no recording: no panic
+}
+
+#[test]
+fn vm_samples_feed_every_model_and_replay_without_them_is_unknown() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    assert_eq!(set.system_in_use(), None);
+    set.ingest(&started(1, A, Some(100)));
+    set.ingest(&footprint_in(A, 2, 100, GIB));
+    set.ingest(&vm(3, GIB, 2 * GIB, GIB));
+    assert_eq!(set.system_in_use(), Some(4 * GIB));
+    assert_eq!(set.followed().unwrap().memory().other_bytes, Some(3 * GIB));
+    // A recording that starts after the sample knows it too.
+    set.ingest(&started(4, B, Some(200)));
+    set.ingest(&footprint_in(B, 5, 200, GIB));
+    assert_eq!(set.followed().unwrap().memory().other_bytes, Some(3 * GIB));
+
+    let replay = FlowSet::rebuild(FollowMode::Replay, None, &[alloc_in(A, 1, 1, 64 * MIB)]);
+    assert_eq!(replay.system_in_use(), None);
+    assert_eq!(replay.followed().unwrap().memory().other_bytes, None);
+}
+
+#[test]
+fn replay_follows_its_single_session_even_without_hook_events() {
+    let s = Uuid::from_u128(9);
+    let set = FlowSet::rebuild(
+        FollowMode::Replay,
+        None,
+        &[started(0, s, None), vm(1, 1, 1, 1)],
+    );
+    assert!(set.followed().is_some());
+    assert_eq!((set.recordings(), set.followed_id()), (1, Some(s)));
+}
+
+#[test]
+fn replay_marks_the_session_ended_at_its_last_event() {
+    let set = FlowSet::rebuild(
+        FollowMode::Replay,
+        None,
+        &[started(0, A, Some(1)), ended(5, A)],
+    );
+    assert!(set.followed_ended());
+}
+
+#[test]
+fn at_most_max_models_are_kept_and_the_followed_one_is_never_dropped() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    let id = |i: u128| Uuid::from_u128(10 + i);
+    for i in 0..(MAX_MODELS as u128 + 3) {
+        set.ingest(&started(i as u64 * 2, id(i), Some(i as u32)));
+        set.ingest(&ended(i as u64 * 2 + 1, id(i)));
+    }
+    assert_eq!(set.recordings(), MAX_MODELS);
+    assert_eq!(set.followed_id(), Some(id(MAX_MODELS as u128 + 2)));
+}
+
+#[test]
+fn a_running_recording_outlives_ended_ones_when_room_is_needed() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    let id = |i: u128| Uuid::from_u128(10 + i);
+    set.ingest(&started(0, id(0), Some(1))); // long run, never ends
+    set.ingest(&alloc_in(id(0), 1, 1, 64 * MIB));
+    for i in 1..=(MAX_MODELS as u128 + 2) {
+        set.ingest(&started(i as u64 * 2, id(i), Some(i as u32)));
+        set.ingest(&ended(i as u64 * 2 + 1, id(i)));
+    }
+    // Walk every kept recording: the long run is still among them.
+    let mut seen = Vec::new();
+    for _ in 0..set.recordings() {
+        set.cycle();
+        seen.push(set.followed_id().unwrap());
+    }
+    assert!(seen.contains(&id(0)), "kept: {seen:?}");
+}
+
+#[test]
+fn set_rebuild_equals_incremental_ingest() {
+    let events = vec![
+        started(0, A, Some(1)),
+        alloc_in(A, 1, 1, 64 * MIB),
+        vm(2, GIB, GIB, 0),
+        started(3, B, Some(2)),
+        alloc_in(B, 4, 7, 32 * MIB),
+        ended(5, B),
+    ];
+    let mut inc = FlowSet::new(FollowMode::Live, None);
+    for e in &events {
+        inc.ingest(e);
+    }
+    let rebuilt = FlowSet::rebuild(FollowMode::Live, None, &events);
+    assert_eq!(rebuilt.followed_id(), inc.followed_id());
+    assert_eq!(rebuilt.recordings(), inc.recordings());
+    assert_eq!(rebuilt.followed_ended(), inc.followed_ended());
+    assert_eq!(
+        rebuilt.followed().unwrap().memory(),
+        inc.followed().unwrap().memory()
+    );
 }
