@@ -165,6 +165,21 @@ fn the_flow_model_holds_on_a_recorded_session() {
     for file in a.files() {
         println!("  {} {}", binary_bytes(file.size_bytes), file.name);
     }
+    // The memory lane in 30 s buckets, in decimal GB, to set beside
+    // `smeltr memory <session> --timeline --bucket 30` (DEVICE ALLOC).
+    let buckets = ((last - first) / 30_000_000_000 + 1) as usize;
+    let lane = a.lanes(first, first + buckets as u64 * 30_000_000_000, buckets);
+    let budget = a.memory().budget_bytes.unwrap_or(0);
+    println!("memory lane       bucket      peak   budget%");
+    for (i, peak) in lane.memory_bytes.iter().enumerate() {
+        println!(
+            "                  t+{:<4}s {:>6.2} GB   {:>3.0}%",
+            i * 30,
+            smeltr_core::fmt::decimal_gb(*peak),
+            *peak as f64 * 100.0 / budget.max(1) as f64
+        );
+    }
+
     // A frame at the midpoint, for eyes: SMELTR_SHOW=1.
     if std::env::var_os("SMELTR_SHOW").is_some() {
         use ratatui::{backend::TestBackend, Terminal};
