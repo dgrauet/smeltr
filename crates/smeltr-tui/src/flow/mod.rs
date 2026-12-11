@@ -129,8 +129,13 @@ impl FlowModel {
                 .entered(*module_call_id, *parent_call_id, qualname, ts),
             Payload::ModuleReturned { module_call_id } => self.scopes.returned(*module_call_id, ts),
             Payload::Mark { label, .. } => self.scopes.mark(ts, label),
-            // ModelUnload is deliberately not handled: it means the file
-            // handle was closed, not that memory was released.
+            // An unload means the file handle was closed, not that memory
+            // was released: the file stays listed. It only brings its name.
+            Payload::ModelUnload {
+                path,
+                requested_path: Some(requested),
+                ..
+            } => self.files.requested_as(path, requested),
             Payload::ModelLoad {
                 path, size_bytes, ..
             } => self.files.opened(path, *size_bytes, ts),

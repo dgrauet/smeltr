@@ -50,6 +50,8 @@ pub struct MemoryMap {
     /// Buffers under `TILE_MIN_BYTES`, drawn as one aggregate.
     pub small_count: u32,
     pub small_bytes: u64,
+    /// The part of `small_bytes` in buffers classified `LongLived`.
+    pub small_long_lived_bytes: u64,
     /// Every live buffer, tiles and small ones. Measured.
     pub buffers_bytes: u64,
     /// The share of `buffers_bytes` held by long-lived buffers. Estimated.
@@ -130,6 +132,7 @@ impl MemoryState {
     pub(super) fn map(&self, now_ns: u64, machine: Option<&MachineInfo>) -> MemoryMap {
         let mut tiles = Vec::new();
         let (mut small_count, mut small_bytes, mut long_lived_bytes) = (0u32, 0u64, 0u64);
+        let mut small_long_lived_bytes = 0u64;
         for (id, (bytes, born)) in &self.buffers {
             let role = if now_ns.saturating_sub(*born) >= LONG_LIVED_NS {
                 long_lived_bytes = long_lived_bytes.saturating_add(*bytes);
@@ -147,6 +150,9 @@ impl MemoryState {
             } else {
                 small_count = small_count.saturating_add(1);
                 small_bytes = small_bytes.saturating_add(*bytes);
+                if role == Role::LongLived {
+                    small_long_lived_bytes = small_long_lived_bytes.saturating_add(*bytes);
+                }
             }
         }
         // A stable order, so tiles do not jump around between frames.
@@ -185,6 +191,7 @@ impl MemoryState {
             tiles,
             small_count,
             small_bytes,
+            small_long_lived_bytes,
             buffers_bytes: self.buffers_bytes,
             long_lived_bytes,
             cache_bytes: self.cache_bytes.map(|c| c.min(self.buffers_bytes)),

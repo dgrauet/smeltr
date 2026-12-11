@@ -201,21 +201,48 @@ pub(super) fn render_lanes(
         .collect();
     draw_area(buf, rows.gpu, &busy, 1000, palette.gpu());
 
-    // Scopes: `name ───┤`, an open one running up to now.
+    // Scopes: `name ───┤`, an open one running up to now. A scope too
+    // short to hold its name is named in the gap that follows it.
     put(buf, area.x, rows.scopes, "scopes", Style::default());
+    let spans: Vec<(u16, u16)> = lanes
+        .scopes
+        .iter()
+        .map(|scope| {
+            let first = range.column(scope.start_ns, width);
+            let end = scope.end_ns.unwrap_or_else(|| model.now_ns());
+            (first, range.column(end, width).max(first))
+        })
+        .collect();
     for (i, scope) in lanes.scopes.iter().enumerate() {
-        let first = range.column(scope.start_ns, width);
-        let last = range.column(scope.end_ns.unwrap_or_else(|| model.now_ns()), width);
-        let cells = usize::from(last.saturating_sub(first)) + 1;
-        let closed = scope.end_ns.is_some();
-        let room = cells - usize::from(closed);
-        let name = truncate(&scope.name, room);
-        let mut text = format!("{name}{}", "─".repeat(room - name.chars().count()));
-        if closed {
-            text.push('┤');
-        }
+        let (first, last) = spans[i];
         let style = Style::default().fg(palette.scope(i));
-        put(buf, rows.memory.x + first, rows.scopes, &text, style);
+        let x = rows.memory.x + first;
+        let cells = usize::from(last - first) + 1;
+        if scope.end_ns.is_none() {
+            let name = truncate(&scope.name, cells);
+            let rule = "─".repeat(cells - name.chars().count());
+            put(buf, x, rows.scopes, &format!("{name}{rule}"), style);
+            continue;
+        }
+        let inside = cells - 1;
+        let name_len = scope.name.chars().count();
+        let next = spans.get(i + 1).map_or(width, |(first, _)| *first);
+        let gap = usize::from(next.saturating_sub(last + 1));
+        if name_len > inside && gap > inside {
+            put(
+                buf,
+                x,
+                rows.scopes,
+                &format!("{}┤", "─".repeat(inside)),
+                style,
+            );
+            let name = truncate(&scope.name, gap);
+            put(buf, x + cells as u16, rows.scopes, &name, style);
+        } else {
+            let name = truncate(&scope.name, inside);
+            let rule = "─".repeat(inside - name.chars().count());
+            put(buf, x, rows.scopes, &format!("{name}{rule}┤"), style);
+        }
     }
 }
 
@@ -264,7 +291,10 @@ pub(super) fn render_gpu(
 /// of it this is, and how much memory MLX could reuse.
 pub(super) fn step_line(step: &StepCard, cache_bytes: Option<u64>, width: usize) -> String {
     let mut line = match &step.scope {
-        None => "▸ no scope open".to_string(),
+        None => match &step.last_closed {
+            Some(last) => format!("▸ no scope open · last: {last}"),
+            None => "▸ no scope open".to_string(),
+        },
         Some(scope) => {
             let mut line = format!("▸ {scope}");
             if let Some(child) = &step.child {

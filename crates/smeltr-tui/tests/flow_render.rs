@@ -94,6 +94,7 @@ fn mem_32g() -> MemoryMap {
         ],
         small_count: 0,
         small_bytes: 0,
+        small_long_lived_bytes: 0,
         buffers_bytes: 12 * GIB,
         long_lived_bytes: 8 * GIB,
         cache_bytes: Some(3 * GIB),
@@ -156,16 +157,38 @@ fn the_budget_marker_sits_above_the_budget_column() {
 }
 
 #[test]
-fn small_buffers_get_their_own_segment_and_label() {
+fn small_buffers_are_drawn_beside_the_tiles_of_their_role() {
     let p = tc();
     let mut mem = mem_32g();
     mem.small_count = 1200;
-    mem.small_bytes = 2 * GIB;
-    mem.buffers_bytes = 14 * GIB;
+    mem.small_bytes = 3 * GIB;
+    mem.small_long_lived_bytes = 2 * GIB;
+    mem.buffers_bytes = 15 * GIB;
+    mem.long_lived_bytes = 10 * GIB;
     let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 60 * SEC, &p));
     let y = row_containing_color(&buf, p.free());
-    assert!((count_in_row(&buf, y, p.small()) - 128 * 2 / 32).abs() <= 1);
-    assert!(dump(&buf).contains("1200 small"), "{}", dump(&buf));
+    let cells = |c| count_in_row(&buf, y, c);
+    assert!((cells(p.small(Role::LongLived)) - 128 * 2 / 32).abs() <= 1);
+    assert!((cells(p.small(Role::Working)) - 128 / 32).abs() <= 1);
+    // Left to right: long-lived tiles, their small ones, working tiles,
+    // their small ones — each colour's area is that role's bytes.
+    let first = |c| {
+        (0..130)
+            .find(|x| fg_or_bg_at(&buf, *x, y) == c)
+            .unwrap_or_else(|| panic!("{c:?} missing"))
+    };
+    let order = [
+        first(p.tile(Role::LongLived, 60 * SEC)),
+        first(p.small(Role::LongLived)),
+        first(p.tile(Role::Working, 60 * SEC)),
+        first(p.small(Role::Working)),
+        first(p.process_rest()),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    let out = dump(&buf);
+    assert!(out.contains("long-lived~ 10.00 GiB"), "{out}");
+    assert!(out.contains("working~ 5.00 GiB"), "{out}");
+    assert!(out.contains("of which 1200 small 3.00 GiB"), "{out}");
 }
 
 #[test]
@@ -192,6 +215,15 @@ fn old_sessions_scale_to_the_gpu_budget_and_say_so() {
     assert!(out.contains("12.00 GiB / 25.00 GiB"), "{out}");
     assert!(out.contains("machine RAM not recorded"), "{out}");
     assert!(!out.contains("Unified memory"), "{out}");
+    // Against the budget only the buffers count: the rest of the bar is
+    // headroom, and the process and the machine are not on this scale.
+    let p = tc();
+    let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &p));
+    let y = row_containing_color(&buf, p.free());
+    assert!((count_in_row(&buf, y, p.free()) - 128 * 13 / 25).abs() <= 1);
+    assert_eq!(count_in_row(&buf, y, p.unknown()), 0);
+    assert_eq!(count_in_row(&buf, y, p.process_rest()), 0);
+    assert!(!out.contains("other") && !out.contains("process"), "{out}");
 }
 
 #[test]
@@ -271,7 +303,8 @@ fn recent_tiles_are_brighter_and_256_colour_uses_only_indexed_colours() {
         q.tile(Role::LongLived, 0),
         q.tile(Role::Working, SEC),
         q.tile(Role::Working, 60 * SEC),
-        q.small(),
+        q.small(Role::LongLived),
+        q.small(Role::Working),
         q.other(),
         q.unknown(),
         q.free(),
@@ -288,7 +321,8 @@ fn every_segment_colour_is_distinct() {
         let colours = [
             p.tile(Role::LongLived, 60 * SEC),
             p.tile(Role::Working, 60 * SEC),
-            p.small(),
+            p.small(Role::LongLived),
+            p.small(Role::Working),
             p.process_rest(),
             p.other(),
             p.unknown(),
@@ -635,6 +669,67 @@ fn step_card_without_a_scope_says_so() {
     let set = FlowSet::rebuild(FollowMode::Replay, None, &[alloc(1, 1, 64 * MIB)]);
     let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
     assert!(dump(&buf).contains("▸ no scope open"), "{}", dump(&buf));
+}
+
+fn scopes_row(buffer: &Buffer) -> String {
+    dump(buffer)
+        .lines()
+        .find(|l| l.starts_with("scopes"))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_scope_too_short_for_its_name_is_named_in_the_gap_after_it() {
+    // Auto-wrapped module calls last milliseconds: narrower than one cell.
+    let events = vec![
+        entered(10 * SEC, 1, None, "UNet"),
+        returned(10 * SEC + 1, 1),
+        entered(40 * SEC, 2, None, "Decoder"),
+        returned(40 * SEC + 1, 2),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_replay());
+    let row = scopes_row(&buf);
+    assert!(row.contains("┤UNet") && row.contains("┤Decoder"), "{row}");
+}
+
+#[test]
+fn a_name_in_the_gap_never_runs_into_the_next_scope() {
+    let long = "A".repeat(80);
+    let events = vec![
+        entered(10 * SEC, 1, None, &long),
+        returned(10 * SEC + 1, 1),
+        entered(13 * SEC, 2, None, "B"),
+        returned(13 * SEC + 1, 2),
+        entered(30 * SEC, 3, None, "wide-enough"),
+        returned(50 * SEC, 3),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_replay());
+    let row = scopes_row(&buf);
+    // 3 s is about five cells: the long name is cut before the next tick.
+    assert!(row.matches('A').count() <= 5, "{row}");
+    assert!(row.contains("┤B"), "{row}");
+    assert!(row.contains("wide-enough─") && row.contains("─┤"), "{row}");
+}
+
+#[test]
+fn between_scopes_the_step_card_names_the_last_one() {
+    let events = vec![
+        entered(SEC, 1, None, "UNet"),
+        returned(2 * SEC, 1),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
+    assert!(
+        dump(&buf).contains("▸ no scope open · last: UNet"),
+        "{}",
+        dump(&buf)
+    );
 }
 
 #[test]

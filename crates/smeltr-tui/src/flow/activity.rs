@@ -41,6 +41,10 @@ pub struct StepCard {
     /// How many direct children of that name the scope has entered so far,
     /// this one included. No event carries a total.
     pub child_occurrence: Option<u32>,
+    /// The top-level scope that closed most recently. Module calls return
+    /// before the GPU runs what they built, so a program is often between
+    /// two scopes.
+    pub last_closed: Option<String>,
 }
 
 /// A model file the program opened. MLX loads lazily: this marks the file
@@ -240,6 +244,7 @@ pub(super) struct Scopes {
     closed: VecDeque<ScopeSegment>,
     /// In opening order.
     open: Vec<OpenScope>,
+    last_closed: Option<String>,
     marks: VecDeque<(u64, String)>,
 }
 
@@ -301,6 +306,7 @@ impl Scopes {
         if self.closed.len() >= SCOPE_SEGMENTS_CAP {
             self.closed.pop_front();
         }
+        self.last_closed = Some(scope.name.clone());
         self.closed.push_back(ScopeSegment {
             name: scope.name,
             start_ns: scope.start_ns,
@@ -316,14 +322,13 @@ impl Scopes {
     }
 
     pub(super) fn step(&self) -> StepCard {
-        let Some(scope) = self.open.last() else {
-            return StepCard::default();
-        };
-        let child = scope.open_children.last();
+        let scope = self.open.last();
+        let child = scope.and_then(|s| s.open_children.last());
         StepCard {
-            scope: Some(scope.name.clone()),
+            scope: scope.map(|s| s.name.clone()),
             child: child.map(|c| c.name.clone()),
             child_occurrence: child.map(|c| c.occurrence),
+            last_closed: self.last_closed.clone(),
         }
     }
 
@@ -359,11 +364,15 @@ impl Scopes {
 
 /// Most recent first.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Files(Vec<OpenedFile>);
+pub(super) struct Files {
+    list: Vec<OpenedFile>,
+    /// The canonical path of each entry of `list`, to join an unload on.
+    paths: Vec<String>,
+}
 
 impl Files {
     pub(super) fn opened(&mut self, path: &str, size_bytes: u64, ts: u64) {
-        self.0.insert(
+        self.list.insert(
             0,
             OpenedFile {
                 name: smeltr_core::fmt::basename(path).to_string(),
@@ -371,10 +380,23 @@ impl Files {
                 opened_ns: ts,
             },
         );
-        self.0.truncate(OPENED_FILES_CAP);
+        self.paths.insert(0, path.to_string());
+        self.list.truncate(OPENED_FILES_CAP);
+        self.paths.truncate(OPENED_FILES_CAP);
+    }
+
+    /// The Hugging Face cache resolves a model file to a blob named by its
+    /// hash; the name the program asked for only arrives with the unload.
+    pub(super) fn requested_as(&mut self, path: &str, requested: &str) {
+        let name = smeltr_core::fmt::basename(requested);
+        for (file, canonical) in self.list.iter_mut().zip(&self.paths) {
+            if canonical == path {
+                file.name = name.to_string();
+            }
+        }
     }
 
     pub(super) fn list(&self) -> &[OpenedFile] {
-        &self.0
+        &self.list
     }
 }

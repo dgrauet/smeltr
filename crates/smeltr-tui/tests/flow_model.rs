@@ -78,6 +78,22 @@ fn long_lived_tiles_come_first_whatever_their_ids() {
 }
 
 #[test]
+fn the_small_aggregate_is_split_by_role() {
+    // Weights are mostly small tensors: on a real run a third of the live
+    // bytes sat in buffers under 16 MiB, nearly all of them long-lived.
+    let mut model = FlowModel::new(None);
+    for id in 0..3 {
+        model.ingest(&alloc(0, id, MIB));
+    }
+    model.ingest(&alloc(LONG_LIVED_NS + 5, 10, 2 * MIB));
+    model.ingest(&alloc(LONG_LIVED_NS + 5, 11, 64 * MIB));
+    let mem = model.memory();
+    assert_eq!((mem.small_count, mem.small_bytes), (4, 5 * MIB));
+    assert_eq!(mem.small_long_lived_bytes, 3 * MIB);
+    assert_eq!(mem.long_lived_bytes, 3 * MIB);
+}
+
+#[test]
 fn small_long_lived_buffers_count_in_the_long_lived_total() {
     let mut m = FlowModel::new(None);
     m.ingest(&alloc(0, 1, 4096));
@@ -310,7 +326,8 @@ fn step_card_names_the_scope_and_counts_repeated_children() {
         StepCard {
             scope: Some("denoise".into()),
             child: None,
-            child_occurrence: None
+            child_occurrence: None,
+            last_closed: None,
         }
     );
     for (i, call) in [201u64, 202, 203].iter().enumerate() {
@@ -324,12 +341,19 @@ fn step_card_names_the_scope_and_counts_repeated_children() {
         StepCard {
             scope: Some("denoise".into()),
             child: Some("UNet".into()),
-            child_occurrence: Some(3)
+            child_occurrence: Some(3),
+            last_closed: None,
         }
     );
     m.ingest(&returned(40, 203));
     m.ingest(&returned(41, 100));
-    assert_eq!(m.step(), StepCard::default());
+    assert_eq!(
+        m.step(),
+        StepCard {
+            last_closed: Some("denoise".into()),
+            ..StepCard::default()
+        }
+    );
 }
 
 #[test]
@@ -345,7 +369,8 @@ fn children_are_counted_per_name_and_grandchildren_are_not_children() {
         StepCard {
             scope: Some("pipeline".into()),
             child: Some("UNet".into()),
-            child_occurrence: Some(1)
+            child_occurrence: Some(1),
+            last_closed: None,
         }
     );
 }
@@ -420,6 +445,62 @@ fn opened_files_list_basenames_most_recent_first_and_unload_changes_nothing() {
             }
         ]
     );
+}
+
+#[test]
+fn a_hash_named_blob_takes_the_name_the_program_asked_for() {
+    // The Hugging Face cache resolves a model file to a blob named by its
+    // hash; the readable name only arrives with the unload.
+    let blob = "/hub/models--x/blobs/8f5c88f40ce1818052a8041de14a9f13";
+    let mut model = FlowModel::new(None);
+    model.ingest(&model_load(1, blob, 2 * GIB));
+    model.ingest(&model_load(2, "/hub/other/blobs/234329cbea9cc73d", GIB));
+    assert_eq!(model.files()[1].name, "8f5c88f40ce1818052a8041de14a9f13");
+    model.ingest(&model_unload_as(
+        3,
+        blob,
+        Some("/hub/models--x/snapshots/5b1c/paint_dino.safetensors"),
+    ));
+    let names: Vec<&str> = model.files().iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["234329cbea9cc73d", "paint_dino.safetensors"]);
+    assert_eq!(model.files()[1].size_bytes, 2 * GIB);
+    // An unload for a file never seen opened changes nothing.
+    model.ingest(&model_unload_as(
+        4,
+        "/elsewhere/blob",
+        Some("/elsewhere/x.safetensors"),
+    ));
+    assert_eq!(model.files().len(), 2);
+}
+
+#[test]
+fn the_same_file_opened_twice_is_renamed_in_both_entries() {
+    let mut model = FlowModel::new(None);
+    model.ingest(&model_load(1, "/hub/blobs/abc", GIB));
+    model.ingest(&model_load(2, "/hub/blobs/abc", GIB));
+    model.ingest(&model_unload_as(
+        3,
+        "/hub/blobs/abc",
+        Some("/hub/snap/vae.safetensors"),
+    ));
+    assert!(model.files().iter().all(|f| f.name == "vae.safetensors"));
+}
+
+#[test]
+fn with_no_scope_open_the_step_card_remembers_the_last_one() {
+    // Module calls build the graph and return before the GPU runs it: on a
+    // real run the program is "between scopes" most of the time.
+    let mut model = FlowModel::new(None);
+    assert_eq!(model.step().last_closed, None);
+    model.ingest(&entered(1, 1, None, "load"));
+    model.ingest(&entered(2, 2, Some(1), "Linear"));
+    model.ingest(&returned(3, 2)); // a child returning is not a scope closing
+    assert_eq!(model.step().last_closed, None);
+    model.ingest(&returned(4, 1));
+    model.ingest(&entered(5, 3, None, "UNet"));
+    model.ingest(&returned(6, 3));
+    let step = model.step();
+    assert_eq!((step.scope, step.last_closed), (None, Some("UNet".into())));
 }
 
 #[test]

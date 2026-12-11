@@ -75,9 +75,13 @@ impl Palette {
         }
     }
 
-    /// The aggregate of buffers too small for a tile of their own.
-    pub fn small(&self) -> Color {
-        self.pick((112, 124, 168), 103)
+    /// The aggregate of buffers too small for a tile of their own: a
+    /// muted shade of their role's colour.
+    pub fn small(&self, role: Role) -> Color {
+        match role {
+            Role::LongLived => self.pick((150, 112, 62), 137),
+            Role::Working => self.pick((62, 112, 150), 60),
+        }
     }
 
     /// The traced process beyond its Metal buffers.

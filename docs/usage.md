@@ -150,9 +150,10 @@ scopes        load───┤ denoise──────────────
 
 - **Unified memory** — the whole machine's RAM as one bar. Each Metal buffer of 16 MiB
   or more is a tile: amber when it has lived more than 10 s (weights, typically), blue
-  otherwise, brighter when just allocated. Then come the smaller buffers as one block,
-  the rest of the traced process, the rest of the machine, and free memory. `▼` marks
-  the GPU budget (`recommendedMaxWorkingSetSize`).
+  otherwise, brighter when just allocated. The smaller buffers of each role follow its
+  tiles as one muted block — weights are mostly small tensors, so that block is large.
+  Then come the rest of the traced process, the rest of the machine, and free memory.
+  `▼` marks the GPU budget (`recommendedMaxWorkingSetSize`).
 - **`~` marks an estimate.** Buffers carry no label: "long-lived" and "working" are
   inferred from how long a buffer has been alive, not measured.
 - **The cache bracket gives a size, not a place.** MLX's reusable cache lives inside the
@@ -160,17 +161,22 @@ scopes        load───┤ denoise──────────────
 - **`other ?` and a striped tail** mean the session holds no system-wide memory sample
   (a replayed recording never does): that part of the machine is unknown, not free.
 - **SSD — files opened** lists model files most recent first. MLX loads lazily, so this
-  is what was opened, not how much of it has reached memory.
+  is what was opened, not how much of it has reached memory. A file from the Hugging
+  Face cache shows its hash name for the instant before its real name arrives.
 - **GPU** — the share of the last 5 s with a command buffer running, the command
   buffers in flight, and the kernel with the most GPU time.
 - **Lanes** — device memory against the GPU budget (dashed line), GPU occupancy, and
   top-level scopes, over the last two minutes in live mode or the whole session in
   replay (the `▾` cursor follows the scrub position). `▏` on the ruler is a mark.
 - **Step card** (last line) — the scope the program is in, its current child, and which
-  pass of that child this is. No event carries a total, so none is shown.
+  pass of that child this is. No event carries a total, so none is shown. Module calls
+  return before the GPU runs what they built, so without explicit `smeltr.scope(...)`
+  blocks the card mostly reads `no scope open · last: <module>` and the scope lane shows
+  short ticks, each named in the gap after it.
 
 Sessions recorded before machine facts were kept in the metadata scale the bar to the
-GPU budget instead of the machine's RAM, and say so in the title. The full view needs
+GPU budget instead of the machine's RAM, and say so in the title: the bar then shows
+the buffers against the budget, and what is left is headroom. The full view needs
 100×28 under the 3-row header; from 60×12 only the lanes and the step card are drawn;
 below that the classic panels stay and the header says the terminal is too small.
 

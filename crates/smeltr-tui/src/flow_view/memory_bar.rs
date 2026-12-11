@@ -16,7 +16,8 @@ enum Cell {
     /// A buffer tile: its index (to mark where one ends and the next
     /// starts) and its colour.
     Tile(usize, Color),
-    Small,
+    /// The small buffers of one role, as one block.
+    Small(Role),
     ProcessRest,
     Other,
     Unknown,
@@ -25,31 +26,48 @@ enum Cell {
 
 impl Cell {
     fn is_buffer(self) -> bool {
-        matches!(self, Cell::Tile(..) | Cell::Small)
+        matches!(self, Cell::Tile(..) | Cell::Small(_))
     }
 }
 
 /// The bar as `width` cells: each cell takes the segment under its centre.
 fn cells(mem: &MemoryMap, width: u16, now_ns: u64, palette: &Palette) -> Vec<Cell> {
-    let mut segments: Vec<(u64, Cell)> = mem
-        .tiles
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let age = now_ns.saturating_sub(t.born_ns);
-            (t.bytes, Cell::Tile(i, palette.tile(t.role, age)))
-        })
-        .collect();
-    segments.push((mem.small_bytes, Cell::Small));
-    segments.push((mem.process_rest_bytes.unwrap_or(0), Cell::ProcessRest));
-    // Past the process: the rest of the machine when it is known, and
-    // otherwise unknown all the way — never free.
-    let tail = match mem.other_bytes {
-        Some(other) => {
-            segments.push((other, Cell::Other));
-            Cell::Free
+    // Tiles arrive sorted by role: each role's tiles, then its small
+    // buffers, so that a colour's area is that role's bytes.
+    let small_long_lived = mem.small_long_lived_bytes.min(mem.small_bytes);
+    let mut segments: Vec<(u64, Cell)> = Vec::with_capacity(mem.tiles.len() + 5);
+    let tile = |(i, t): (usize, &crate::flow::Tile)| {
+        let age = now_ns.saturating_sub(t.born_ns);
+        (t.bytes, Cell::Tile(i, palette.tile(t.role, age)))
+    };
+    let working_from = mem.tiles.partition_point(|t| t.role == Role::LongLived);
+    segments.extend(mem.tiles[..working_from].iter().enumerate().map(tile));
+    segments.push((small_long_lived, Cell::Small(Role::LongLived)));
+    segments.extend(
+        mem.tiles[working_from..]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| tile((working_from + i, t))),
+    );
+    segments.push((
+        mem.small_bytes - small_long_lived,
+        Cell::Small(Role::Working),
+    ));
+    // Against the GPU budget only the buffers count: what is left of the
+    // bar is headroom. The process and the machine are not on that scale.
+    let tail = if mem.scale == Scale::GpuBudget {
+        Cell::Free
+    } else {
+        segments.push((mem.process_rest_bytes.unwrap_or(0), Cell::ProcessRest));
+        // Past the process: the rest of the machine when it is known, and
+        // otherwise unknown all the way — never free.
+        match mem.other_bytes {
+            Some(other) => {
+                segments.push((other, Cell::Other));
+                Cell::Free
+            }
+            None => Cell::Unknown,
         }
-        None => Cell::Unknown,
     };
 
     let scale = u128::from(mem.scale_bytes);
@@ -114,15 +132,23 @@ fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
         )),
     ];
     if mem.small_count > 0 {
-        spans.push(chip(palette.small()));
+        // Small buffers are counted in the two figures above.
+        spans.push(Span::styled(
+            "■",
+            Style::default().fg(palette.small(Role::LongLived)),
+        ));
+        spans.push(chip(palette.small(Role::Working)));
         spans.push(Span::styled(
             format!(
-                "{} small {}  ",
+                "of which {} small {}  ",
                 mem.small_count,
                 binary_bytes(mem.small_bytes)
             ),
             dim,
         ));
+    }
+    if mem.scale == Scale::GpuBudget {
+        return Line::from(spans);
     }
     if let Some(rest) = mem.process_rest_bytes {
         spans.push(chip(palette.process_rest()));
@@ -208,7 +234,7 @@ pub fn render_memory(
                 Some(Cell::Tile(prev, _)) if prev != index => (color, "▏"),
                 _ => (color, " "),
             },
-            Cell::Small => (palette.small(), " "),
+            Cell::Small(role) => (palette.small(role), " "),
             Cell::ProcessRest => (palette.process_rest(), " "),
             Cell::Other => (palette.other(), " "),
             Cell::Unknown => (palette.unknown(), if i % 4 == 2 { "?" } else { " " }),

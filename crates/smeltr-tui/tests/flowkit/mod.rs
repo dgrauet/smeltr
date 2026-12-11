@@ -189,6 +189,12 @@ pub fn model_load(ts: u64, path: &str, size: u64) -> Event {
 }
 
 pub fn model_unload(ts: u64, path: &str) -> Event {
+    model_unload_as(ts, path, None)
+}
+
+/// An unload carrying the path the program passed, as the sidecar sends it
+/// when the canonical path is a hash-named Hugging Face blob.
+pub fn model_unload_as(ts: u64, path: &str, requested: Option<&str>) -> Event {
     sidecar(
         ts,
         Payload::ModelUnload {
@@ -198,7 +204,7 @@ pub fn model_unload(ts: u64, path: &str) -> Event {
             tensor_count: None,
             unread_count: None,
             unread_keys: Vec::new(),
-            requested_path: None,
+            requested_path: requested.map(Into::into),
         },
     )
 }
