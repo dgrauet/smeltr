@@ -1,0 +1,123 @@
+//! Colours of the flow view, in 24-bit when the terminal has it and in the
+//! 256-colour cube otherwise.
+
+use crate::flow::Role;
+use ratatui::style::Color;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    TrueColor,
+    Indexed256,
+}
+
+/// A tile allocated less than this long ago is drawn at full brightness.
+const FRESH_NS: u64 = 2_000_000_000;
+/// From this age on a tile has its resting colour.
+const SETTLED_NS: u64 = 10_000_000_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    depth: ColorDepth,
+}
+
+impl Palette {
+    pub fn new(depth: ColorDepth) -> Self {
+        Self { depth }
+    }
+
+    /// 24-bit when `COLORTERM` announces it (`truecolor` or `24bit`), the
+    /// 256-colour cube otherwise: Terminal.app sets neither.
+    pub fn detect() -> Self {
+        let truecolor = std::env::var("COLORTERM")
+            .map(|v| matches!(v.as_str(), "truecolor" | "24bit"))
+            .unwrap_or(false);
+        Self::new(if truecolor {
+            ColorDepth::TrueColor
+        } else {
+            ColorDepth::Indexed256
+        })
+    }
+
+    pub fn depth(&self) -> ColorDepth {
+        self.depth
+    }
+
+    /// A buffer tile: hue by role, brightness by how recently it was
+    /// allocated, so churn shows as a shimmer and settled memory stays calm.
+    pub fn tile(&self, role: Role, age_ns: u64) -> Color {
+        let (fresh, settled, fresh_index, settled_index) = match role {
+            Role::LongLived => ((255, 200, 110), (196, 140, 60), 215, 172),
+            Role::Working => ((150, 215, 255), (70, 150, 200), 117, 67),
+        };
+        match self.depth {
+            ColorDepth::Indexed256 => Color::Indexed(if age_ns < FRESH_NS {
+                fresh_index
+            } else {
+                settled_index
+            }),
+            ColorDepth::TrueColor => {
+                // 1000 = fresh, 0 = settled.
+                let t = if age_ns <= FRESH_NS {
+                    1000
+                } else if age_ns >= SETTLED_NS {
+                    0
+                } else {
+                    (SETTLED_NS - age_ns) * 1000 / (SETTLED_NS - FRESH_NS)
+                };
+                let mix =
+                    |a: u8, b: u8| ((u64::from(a) * t + u64::from(b) * (1000 - t)) / 1000) as u8;
+                Color::Rgb(
+                    mix(fresh.0, settled.0),
+                    mix(fresh.1, settled.1),
+                    mix(fresh.2, settled.2),
+                )
+            }
+        }
+    }
+
+    /// The aggregate of buffers too small for a tile of their own.
+    pub fn small(&self) -> Color {
+        self.pick((112, 124, 168), 103)
+    }
+
+    /// The traced process beyond its Metal buffers.
+    pub fn process_rest(&self) -> Color {
+        self.pick((132, 96, 160), 97)
+    }
+
+    /// The rest of the machine in use.
+    pub fn other(&self) -> Color {
+        self.pick((96, 96, 100), 242)
+    }
+
+    /// Memory nothing recorded tells us about: neither in use nor free.
+    pub fn unknown(&self) -> Color {
+        self.pick((72, 62, 48), 58)
+    }
+
+    pub fn free(&self) -> Color {
+        self.pick((36, 36, 42), 235)
+    }
+
+    /// Text and marks drawn over a coloured cell.
+    pub fn ink(&self) -> Color {
+        self.pick((16, 16, 20), 233)
+    }
+
+    /// Secondary text: legends, hints.
+    pub fn dim(&self) -> Color {
+        self.pick((140, 140, 150), 245)
+    }
+
+    /// The GPU budget marker.
+    pub fn budget(&self) -> Color {
+        self.pick((240, 90, 90), 203)
+    }
+
+    fn pick(&self, rgb: (u8, u8, u8), index: u8) -> Color {
+        match self.depth {
+            ColorDepth::TrueColor => Color::Rgb(rgb.0, rgb.1, rgb.2),
+            ColorDepth::Indexed256 => Color::Indexed(index),
+        }
+    }
+}

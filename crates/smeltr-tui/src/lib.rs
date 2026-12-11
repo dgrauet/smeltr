@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod flow;
+pub mod flow_view;
 pub mod live;
 pub mod models;
 pub mod render;

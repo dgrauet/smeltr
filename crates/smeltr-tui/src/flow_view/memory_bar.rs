@@ -1,0 +1,285 @@
+//! The memory map: one bar for the machine's memory, a tile per large
+//! buffer, and the model files opened.
+
+use super::palette::Palette;
+use crate::flow::{MemoryMap, OpenedFile, Role, Scale};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use smeltr_core::fmt::{binary_bytes, truncate};
+
+/// What one cell of the bar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cell {
+    /// A buffer tile: its index (to mark where one ends and the next
+    /// starts) and its colour.
+    Tile(usize, Color),
+    Small,
+    ProcessRest,
+    Other,
+    Unknown,
+    Free,
+}
+
+impl Cell {
+    fn is_buffer(self) -> bool {
+        matches!(self, Cell::Tile(..) | Cell::Small)
+    }
+}
+
+/// The bar as `width` cells: each cell takes the segment under its centre.
+fn cells(mem: &MemoryMap, width: u16, now_ns: u64, palette: &Palette) -> Vec<Cell> {
+    let mut segments: Vec<(u64, Cell)> = mem
+        .tiles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let age = now_ns.saturating_sub(t.born_ns);
+            (t.bytes, Cell::Tile(i, palette.tile(t.role, age)))
+        })
+        .collect();
+    segments.push((mem.small_bytes, Cell::Small));
+    segments.push((mem.process_rest_bytes.unwrap_or(0), Cell::ProcessRest));
+    // Past the process: the rest of the machine when it is known, and
+    // otherwise unknown all the way — never free.
+    let tail = match mem.other_bytes {
+        Some(other) => {
+            segments.push((other, Cell::Other));
+            Cell::Free
+        }
+        None => Cell::Unknown,
+    };
+
+    let scale = u128::from(mem.scale_bytes);
+    let mut out = Vec::with_capacity(usize::from(width));
+    let mut segment = 0usize;
+    let mut segment_end = segments.first().map_or(0, |s| u128::from(s.0));
+    for x in 0..u128::from(width) {
+        let centre = (2 * x + 1) * scale / (2 * u128::from(width));
+        while segment < segments.len() && centre >= segment_end {
+            segment += 1;
+            if let Some(next) = segments.get(segment) {
+                segment_end += u128::from(next.0);
+            }
+        }
+        out.push(segments.get(segment).map_or(tail, |s| s.1));
+    }
+    out
+}
+
+fn title(mem: &MemoryMap) -> String {
+    match mem.scale {
+        Scale::Unknown => "Unified memory — waiting for samples".to_string(),
+        Scale::GpuBudget => format!(
+            "GPU budget — {} / {} (machine RAM not recorded)",
+            binary_bytes(mem.buffers_bytes),
+            binary_bytes(mem.scale_bytes)
+        ),
+        Scale::PhysicalRam => {
+            let in_use = mem
+                .buffers_bytes
+                .saturating_add(mem.process_rest_bytes.unwrap_or(0))
+                .saturating_add(mem.other_bytes.unwrap_or(0));
+            let mut title = format!(
+                "Unified memory — {} / {}",
+                binary_bytes(in_use),
+                binary_bytes(mem.scale_bytes)
+            );
+            if let Some(budget) = mem.budget_bytes.filter(|b| *b > 0) {
+                let pct = (u128::from(mem.buffers_bytes) * 100 + u128::from(budget) / 2)
+                    / u128::from(budget);
+                title.push_str(&format!(" — {pct} % of GPU budget"));
+            }
+            title
+        }
+    }
+}
+
+fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
+    let chip = |color: Color| Span::styled("■ ", Style::default().fg(color));
+    let dim = Style::default().fg(palette.dim());
+    let mut spans = vec![
+        chip(palette.tile(Role::LongLived, u64::MAX)),
+        // `~`: estimated from how long buffers have been alive.
+        Span::raw(format!(
+            "long-lived~ {}  ",
+            binary_bytes(mem.long_lived_bytes)
+        )),
+        chip(palette.tile(Role::Working, u64::MAX)),
+        Span::raw(format!(
+            "working~ {}  ",
+            binary_bytes(mem.buffers_bytes.saturating_sub(mem.long_lived_bytes))
+        )),
+    ];
+    if mem.small_count > 0 {
+        spans.push(chip(palette.small()));
+        spans.push(Span::styled(
+            format!(
+                "{} small {}  ",
+                mem.small_count,
+                binary_bytes(mem.small_bytes)
+            ),
+            dim,
+        ));
+    }
+    if let Some(rest) = mem.process_rest_bytes {
+        spans.push(chip(palette.process_rest()));
+        spans.push(Span::raw(format!("process {}  ", binary_bytes(rest))));
+    }
+    match mem.other_bytes {
+        Some(other) => {
+            spans.push(chip(palette.other()));
+            spans.push(Span::raw(format!("other {}", binary_bytes(other))));
+        }
+        None => {
+            spans.push(chip(palette.unknown()));
+            spans.push(Span::styled("other ?", dim));
+        }
+    }
+    Line::from(spans)
+}
+
+/// The cache bracket: as wide as the cache's share of the buffer cells,
+/// ending where they end. It gives a size, not a place — which buffers the
+/// cache holds is not known.
+fn cache_bracket(mem: &MemoryMap, buffer_cells: usize, width: usize) -> Option<String> {
+    let cache = mem.cache_bytes.filter(|c| *c > 0)?;
+    if mem.buffers_bytes == 0 || width == 0 {
+        return None;
+    }
+    let label = format!("{} reusable (MLX cache)", binary_bytes(cache));
+    let span = (u128::from(cache) * buffer_cells as u128 / u128::from(mem.buffers_bytes)) as usize;
+    let text = if span >= label.chars().count() + 6 {
+        let dashes = span - label.chars().count() - 4;
+        format!(
+            "└{} {label} {}┘",
+            "─".repeat(dashes / 2),
+            "─".repeat(dashes - dashes / 2)
+        )
+    } else {
+        format!("└─ {label} ─┘")
+    };
+    let len = text.chars().count();
+    // Right-aligned under the buffers, pulled back inside the box if the
+    // text is wider than the room to its left.
+    let start = buffer_cells
+        .saturating_sub(len.min(buffer_cells.max(span)))
+        .min(width.saturating_sub(len));
+    Some(format!("{}{text}", " ".repeat(start)))
+}
+
+pub fn render_memory(
+    frame: &mut Frame,
+    area: Rect,
+    mem: &MemoryMap,
+    now_ns: u64,
+    palette: &Palette,
+) {
+    let block = Block::default().borders(Borders::ALL).title(title(mem));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 || mem.scale == Scale::Unknown || mem.scale_bytes == 0
+    {
+        return;
+    }
+
+    // Rows, by priority as the box shrinks: bar, legend, marker, bracket.
+    let h = inner.height;
+    let marker_row = (h >= 3).then_some(inner.y);
+    let bar_top = inner.y + u16::from(h >= 3);
+    let bar_height = match h {
+        0..=4 => 1,
+        5 => 2,
+        _ => 3,
+    };
+    let legend_row = (h >= 2).then_some(bar_top + bar_height);
+    let bracket_row = (h >= 4).then_some(bar_top + bar_height + 1);
+
+    let cells = cells(mem, inner.width, now_ns, palette);
+    let buf = frame.buffer_mut();
+    for (i, cell) in cells.iter().enumerate() {
+        let x = inner.x + i as u16;
+        let previous = i.checked_sub(1).map(|p| cells[p]);
+        let (bg, symbol) = match *cell {
+            // A thin rule where one tile ends and the next begins.
+            Cell::Tile(index, color) => match previous {
+                Some(Cell::Tile(prev, _)) if prev != index => (color, "▏"),
+                _ => (color, " "),
+            },
+            Cell::Small => (palette.small(), " "),
+            Cell::ProcessRest => (palette.process_rest(), " "),
+            Cell::Other => (palette.other(), " "),
+            Cell::Unknown => (palette.unknown(), if i % 4 == 2 { "?" } else { " " }),
+            Cell::Free => (palette.free(), " "),
+        };
+        let fg = if *cell == Cell::Unknown {
+            palette.dim()
+        } else {
+            palette.ink()
+        };
+        for y in bar_top..bar_top + bar_height {
+            buf[(x, y)].set_symbol(symbol).set_bg(bg).set_fg(fg);
+        }
+    }
+
+    if let (Some(y), Some(budget)) = (marker_row, mem.budget_bytes) {
+        let x = u128::from(budget) * u128::from(inner.width) / u128::from(mem.scale_bytes);
+        if x < u128::from(inner.width) {
+            buf[(inner.x + x as u16, y)]
+                .set_symbol("▼")
+                .set_fg(palette.budget());
+        }
+    }
+
+    if let Some(y) = legend_row {
+        frame.render_widget(
+            Paragraph::new(legend(mem, palette)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+    if let Some(y) = bracket_row {
+        let buffer_cells = cells.iter().filter(|c| c.is_buffer()).count();
+        if let Some(text) = cache_bracket(mem, buffer_cells, usize::from(inner.width)) {
+            frame.render_widget(
+                Paragraph::new(text).style(Style::default().fg(palette.dim())),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+    }
+}
+
+/// The model files the program opened, most recent first. MLX loads lazily,
+/// so this is what was opened, not what has arrived in memory.
+pub fn render_files(frame: &mut Frame, area: Rect, files: &[OpenedFile]) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("SSD — files opened");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = usize::from(inner.width);
+    let lines: Vec<Line> = if files.is_empty() {
+        vec![Line::from(truncate("no model file opened yet", width))]
+    } else {
+        files
+            .iter()
+            .take(usize::from(inner.height))
+            .map(|file| {
+                let size = binary_bytes(file.size_bytes);
+                // The size keeps its column when there is room for both.
+                let room = width.saturating_sub(size.chars().count() + 1);
+                if room < 4 {
+                    return Line::from(truncate(&file.name, width));
+                }
+                let name = truncate(&file.name, room);
+                let pad = width - size.chars().count() - name.chars().count();
+                Line::from(format!("{name}{}{size}", " ".repeat(pad)))
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), inner);
+}
