@@ -60,7 +60,20 @@ pub struct RenderOverlay<'a> {
     /// Persistent daemon-connection banner (#114); shown until reconnected,
     /// unlike `status` which any key dismisses.
     pub conn_banner: Option<&'a str>,
+    /// The flow view replaces the panels under the header when set.
+    pub flow: Option<FlowOverlay<'a>>,
 }
+
+/// What the flow view is drawn from.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowOverlay<'a> {
+    pub set: &'a crate::flow::FlowSet,
+    pub palette: &'a crate::flow_view::Palette,
+}
+
+/// Shown when the flow view was asked for and does not fit under the
+/// 3-row header: 60x12 for the view itself.
+const FLOW_TOO_SMALL: &str = "terminal too small for the flow view (needs 60x15)";
 
 /// Case-insensitive substring match over a notice's kind + summary.
 pub fn matches_filter(entry: &crate::state::LogEntry, query: &str) -> bool {
@@ -107,6 +120,38 @@ pub fn format_gauge(g: ReplayGauge) -> String {
 
 pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: RenderOverlay) {
     let area = frame.area();
+
+    // The flow view takes everything under the header, like the models
+    // view. When it does not fit, the classic panels stay and say why.
+    let too_small_status;
+    let mut overlay = overlay;
+    if let Some(flow) = overlay.flow {
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(1)])
+            .split(area);
+        let flow_ctx = crate::flow_view::FlowCtx {
+            mode_label: ctx.mode_label,
+            replay: overlay.replay.map(|g| (g.position_ns, g.duration_ns)),
+        };
+        if crate::flow_view::render_flow(frame, outer[1], flow.set, state, flow_ctx, flow.palette) {
+            render_timeline(
+                frame,
+                outer[0],
+                state,
+                ctx,
+                overlay.status,
+                overlay.replay,
+                overlay.conn_banner,
+            );
+            return;
+        }
+        too_small_status = match overlay.status {
+            Some(status) => format!("{status} \u{00b7} {FLOW_TOO_SMALL}"),
+            None => FLOW_TOO_SMALL.to_string(),
+        };
+        overlay.status = Some(&too_small_status);
+    }
 
     // Models view takes the entire central area (below the timeline header).
     if ctx.show_models {

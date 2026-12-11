@@ -13,6 +13,7 @@ use smeltr_tui::flow_view::{
     layout_for, ordinal, render_files, render_flow, render_memory, ColorDepth, FlowCtx, FlowLayout,
     Palette,
 };
+use smeltr_tui::render::{render, FlowOverlay, Panel, RenderCtx, RenderOverlay, ReplayGauge};
 use smeltr_tui::state::UiState;
 use uuid::Uuid;
 
@@ -667,4 +668,74 @@ fn flow_view_never_panics_across_sizes() {
     let _ = flow(120, 30, &empty, &UiState::default(), zero);
     let one = FlowSet::rebuild(FollowMode::Replay, None, &[mark(5, "only")]);
     let _ = flow(120, 30, &one, &UiState::default(), zero);
+}
+
+// ---- through the app's top-level render ----
+
+fn app_frame(w: u16, h: u16, flow: bool, status: Option<&str>) -> String {
+    let set = replay_set();
+    let ui = UiState::rebuild(&sample_session());
+    let palette = tc();
+    let ctx = RenderCtx {
+        focus: Panel::Timeline,
+        paused: false,
+        mode_label: "replay",
+        show_hot_kernels: false,
+        show_models: false,
+    };
+    let overlay = RenderOverlay {
+        status,
+        replay: Some(ReplayGauge {
+            playing: true,
+            at_end: false,
+            position_ns: 30 * SEC,
+            duration_ns: 60 * SEC,
+        }),
+        flow: flow.then_some(FlowOverlay {
+            set: &set,
+            palette: &palette,
+        }),
+        ..Default::default()
+    };
+    dump_of(w, h, |f| render(f, &ui, ctx, overlay))
+}
+
+#[test]
+fn the_app_draws_the_flow_view_under_its_usual_header() {
+    let out = app_frame(140, 44, true, None);
+    assert!(out.contains("smeltr · replay"), "{out}");
+    assert!(out.contains("▶ 00:30 / 01:00"), "the replay gauge:\n{out}");
+    assert!(out.contains("flow · replay · 00000000"), "{out}");
+    assert!(
+        out.contains("Unified memory") && out.contains("▸ denoise"),
+        "{out}"
+    );
+    assert!(!out.contains("Metal CBs"), "{out}");
+    assert!(!out.contains("too small"), "{out}");
+}
+
+#[test]
+fn without_the_flow_overlay_the_classic_panels_are_unchanged() {
+    let out = app_frame(140, 44, false, None);
+    assert!(
+        out.contains("Metal CBs") && !out.contains("flow ·"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_terminal_too_small_for_the_flow_view_keeps_the_classic_panels_and_says_why() {
+    let out = app_frame(110, 14, true, None);
+    assert!(out.contains("Metal CBs"), "{out}");
+    assert!(
+        out.contains("terminal too small for the flow view (needs 60x15)"),
+        "{out}"
+    );
+    assert!(!out.contains("flow · replay"), "{out}");
+    // A status already on screen is kept beside the notice.
+    let out = app_frame(140, 14, true, Some("snapshot saved"));
+    assert!(
+        out.contains("snapshot saved") && out.contains("too small"),
+        "{out}"
+    );
 }

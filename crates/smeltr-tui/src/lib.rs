@@ -14,3 +14,8 @@ pub mod state;
 pub use app::App;
 pub use render::{render, Panel, RenderCtx};
 pub use state::UiState;
+
+/// Event builders shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/flowkit/mod.rs"]
+mod flowkit;
