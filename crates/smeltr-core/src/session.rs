@@ -98,6 +98,28 @@ pub struct SessionMetadata {
     /// comparisons need to know. Absent on sessions recorded before 0.28.14.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smeltr_version: Option<String>,
+    /// Facts about the machine the session was recorded on. Absent on
+    /// sessions recorded before 0.32. (`host` above is the hostname.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineInfo>,
+}
+
+/// What a viewer needs to know about the recording machine to draw its
+/// memory to scale. Read once at session start by
+/// `smeltr_probes_vm::machine_info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    /// Installed physical memory (`hw.memsize`).
+    pub ram_bytes: u64,
+    /// CPU brand string, e.g. "Apple M2 Pro".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<String>,
+    /// Logical performance cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_cores: Option<u8>,
+    /// Logical efficiency cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_cores: Option<u8>,
 }
 
 /// The event a post-mortem session was flushed for.
@@ -174,6 +196,7 @@ impl SessionMetadata {
             smeltr_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             dropped_events: None,
             event_count: None,
+            machine: None,
         }
     }
 }
@@ -575,5 +598,47 @@ argv = []
             None => std::env::remove_var("SMELTR_HOME"),
         }
         assert!(got.ends_with(".smeltr"), "got {got:?}");
+    }
+
+    #[test]
+    fn metadata_without_machine_decodes_and_reencodes_without_the_key() {
+        let meta = SessionMetadata::now_starting(SessionId::new());
+        let serialized = toml::to_string(&meta).unwrap();
+        // None is not serialized, so sessions written before the field
+        // existed and sessions written without machine facts look alike.
+        // (Matched as a table header: argv, also serialized, holds the test
+        // filter and may contain the word.)
+        assert!(!serialized.contains("[machine]"), "got:\n{serialized}");
+        let back: SessionMetadata = toml::from_str(&serialized).unwrap();
+        assert_eq!(back.machine, None);
+    }
+
+    #[test]
+    fn machine_info_round_trips() {
+        let mut meta = SessionMetadata::now_starting(SessionId::new());
+        meta.machine = Some(MachineInfo {
+            ram_bytes: 34_359_738_368,
+            chip: Some("Apple M2 Pro".into()),
+            p_cores: Some(8),
+            e_cores: Some(4),
+        });
+        let serialized = toml::to_string(&meta).unwrap();
+        let back: SessionMetadata = toml::from_str(&serialized).unwrap();
+        assert_eq!(back.machine, meta.machine);
+    }
+
+    #[test]
+    fn machine_info_with_only_ram_round_trips() {
+        let mut meta = SessionMetadata::now_starting(SessionId::new());
+        meta.machine = Some(MachineInfo {
+            ram_bytes: 8 << 30,
+            chip: None,
+            p_cores: None,
+            e_cores: None,
+        });
+        let serialized = toml::to_string(&meta).unwrap();
+        assert!(!serialized.contains("chip ="), "got:\n{serialized}");
+        let back: SessionMetadata = toml::from_str(&serialized).unwrap();
+        assert_eq!(back.machine, meta.machine);
     }
 }
