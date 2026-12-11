@@ -125,7 +125,7 @@ the connection is back.
 ### TUI flow view — what is in memory, what the GPU is doing
 
 Press `f` in either mode to replace the panels with the flow view; `f` again brings
-them back. It follows one traced process — in live mode the most recently started
+them back. The flow view and the Models view (`M`) replace each other. It follows one traced process — in live mode the most recently started
 `smeltr record`; when several recordings are kept, `n` follows the next one. When a
 recording ends, its final state stays on screen until another starts.
 

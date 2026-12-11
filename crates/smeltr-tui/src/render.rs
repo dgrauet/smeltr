@@ -123,8 +123,7 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
 
     // The flow view takes everything under the header, like the models
     // view. When it does not fit, the classic panels stay and say why.
-    let too_small_status;
-    let mut overlay = overlay;
+    let mut flow_too_small = false;
     if let Some(flow) = overlay.flow {
         let outer = Layout::default()
             .direction(Direction::Vertical)
@@ -146,13 +145,32 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
             );
             return;
         }
-        too_small_status = match overlay.status {
-            Some(status) => format!("{status} \u{00b7} {FLOW_TOO_SMALL}"),
-            None => FLOW_TOO_SMALL.to_string(),
-        };
-        overlay.status = Some(&too_small_status);
+        flow_too_small = true;
     }
+    render_panels(frame, area, state, ctx, overlay);
+    if flow_too_small && area.width > 2 && area.height > 2 {
+        // On its own line inside the header: the title is cut long before
+        // a status at its end on the narrow terminal that causes this.
+        let line = Rect::new(area.x + 1, area.y + 1, area.width - 2, 1);
+        frame.render_widget(ratatui::widgets::Clear, line);
+        frame.render_widget(
+            Paragraph::new(smeltr_core::fmt::truncate(
+                FLOW_TOO_SMALL,
+                usize::from(line.width),
+            )),
+            line,
+        );
+    }
+}
 
+/// The classic panels: header, four panels, notices.
+fn render_panels(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    ctx: RenderCtx,
+    overlay: RenderOverlay,
+) {
     // Models view takes the entire central area (below the timeline header).
     if ctx.show_models {
         let outer = Layout::default()

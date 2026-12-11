@@ -827,10 +827,28 @@ fn a_terminal_too_small_for_the_flow_view_keeps_the_classic_panels_and_says_why(
         "{out}"
     );
     assert!(!out.contains("flow · replay"), "{out}");
-    // A status already on screen is kept beside the notice.
+    // A status already on screen stays in the title.
     let out = app_frame(140, 14, true, Some("snapshot saved"));
     assert!(
         out.contains("snapshot saved") && out.contains("too small"),
         "{out}"
     );
+}
+
+#[test]
+fn the_too_small_notice_is_readable_on_the_narrow_terminal_that_causes_it() {
+    // The title is cut long before a status at its end: the notice has a
+    // line of its own.
+    let out = app_frame(58, 20, true, None);
+    assert!(
+        out.contains("terminal too small for the flow view (needs 60x15)"),
+        "{out}"
+    );
+    let out = app_frame(40, 20, true, None);
+    assert!(
+        out.contains("terminal too small for the flow view"),
+        "{out}"
+    );
+    // Without the flow view asked for, nothing is said.
+    assert!(!app_frame(58, 20, false, None).contains("too small"));
 }

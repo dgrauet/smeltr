@@ -268,7 +268,12 @@ impl App {
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::Char(' ') => self.paused = !self.paused,
             KeyCode::Char('r') => self.rebuild(&[]),
-            KeyCode::Char('f') => self.show_flow = !self.show_flow,
+            // The flow view and the models view both take the whole area
+            // under the header: asking for one leaves the other.
+            KeyCode::Char('f') => {
+                self.show_flow = !self.show_flow;
+                self.show_models &= !self.show_flow;
+            }
             KeyCode::Char('n') if self.show_flow => self.flow.cycle(),
             KeyCode::Char('s') => {
                 self.status = Some(match crate::snapshot::write_snapshot(&self.state) {
@@ -281,6 +286,7 @@ impl App {
             }
             KeyCode::Char('M') => {
                 self.show_models = !self.show_models;
+                self.show_flow &= !self.show_models;
             }
             _ => {}
         }
@@ -368,6 +374,20 @@ mod tests {
         app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
         app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
         assert_eq!(app.flow.followed_id(), Some(a));
+    }
+
+    #[test]
+    fn the_flow_view_and_the_models_view_replace_each_other() {
+        // Both take the whole area under the header: the last one asked
+        // for is the one shown, and leaving it returns to the panels.
+        let mut app = App::new("live");
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE);
+        assert!((app.show_models, app.show_flow) == (true, false));
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!((app.show_models, app.show_flow) == (false, true));
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!((app.show_models, app.show_flow) == (false, false));
     }
 
     #[test]
