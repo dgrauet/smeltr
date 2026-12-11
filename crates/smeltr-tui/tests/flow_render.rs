@@ -1,0 +1,944 @@
+//! The flow view as drawn: text, colours and proportions on a test backend.
+
+mod flowkit;
+
+use flowkit::*;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
+use ratatui::{Frame, Terminal};
+use smeltr_core::event::Event;
+use smeltr_tui::flow::{FlowModel, FlowSet, FollowMode, MemoryMap, OpenedFile, Role, Scale, Tile};
+use smeltr_tui::flow_view::{
+    layout_for, ordinal, render_files, render_flow, render_memory, ColorDepth, FlowCtx, FlowLayout,
+    Palette,
+};
+use smeltr_tui::render::{render, FlowOverlay, Panel, RenderCtx, RenderOverlay, ReplayGauge};
+use smeltr_tui::state::UiState;
+use uuid::Uuid;
+
+fn buffer_of(w: u16, h: u16, draw: impl FnOnce(&mut Frame)) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(draw).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn dump(buffer: &Buffer) -> String {
+    let mut out = String::new();
+    let area = buffer.area;
+    for y in 0..area.height {
+        for x in 0..area.width {
+            out.push_str(buffer[(area.x + x, area.y + y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Set `SMELTR_SHOW=1` and pass `--nocapture` to print every frame a test
+/// draws: assertions check content, eyes check layout.
+fn dump_of(w: u16, h: u16, draw: impl FnOnce(&mut Frame)) -> String {
+    let out = dump(&buffer_of(w, h, draw));
+    if std::env::var_os("SMELTR_SHOW").is_some() {
+        println!("{out}");
+    }
+    out
+}
+
+/// The colour a cell shows as a block: its background when one is set.
+fn fg_or_bg_at(buffer: &Buffer, x: u16, y: u16) -> Color {
+    let cell = &buffer[(x, y)];
+    if cell.bg != Color::Reset {
+        cell.bg
+    } else {
+        cell.fg
+    }
+}
+
+fn row_containing_color(buffer: &Buffer, color: Color) -> u16 {
+    (0..buffer.area.height)
+        .find(|y| (0..buffer.area.width).any(|x| fg_or_bg_at(buffer, x, *y) == color))
+        .unwrap_or_else(|| panic!("no cell of colour {color:?} in:\n{}", dump(buffer)))
+}
+
+fn count_in_row(buffer: &Buffer, y: u16, color: Color) -> i64 {
+    (0..buffer.area.width)
+        .filter(|x| fg_or_bg_at(buffer, *x, y) == color)
+        .count() as i64
+}
+
+fn tc() -> Palette {
+    Palette::new(ColorDepth::TrueColor)
+}
+
+/// 32 GiB machine: 8 GiB long-lived + 4 GiB working buffers (3 GiB of them
+/// reusable cache), 2 GiB of process beyond them, 4 GiB elsewhere, 14 free.
+fn mem_32g() -> MemoryMap {
+    MemoryMap {
+        scale: Scale::PhysicalRam,
+        scale_bytes: 32 * GIB,
+        budget_bytes: Some(25 * GIB),
+        tiles: vec![
+            Tile {
+                buffer_id: 1,
+                bytes: 8 * GIB,
+                born_ns: 0,
+                role: Role::LongLived,
+            },
+            Tile {
+                buffer_id: 2,
+                bytes: 4 * GIB,
+                born_ns: 0,
+                role: Role::Working,
+            },
+        ],
+        small_count: 0,
+        small_bytes: 0,
+        small_long_lived_bytes: 0,
+        unseen_bytes: 0,
+        buffers_bytes: 12 * GIB,
+        long_lived_bytes: 8 * GIB,
+        cache_bytes: Some(3 * GIB),
+        process_rest_bytes: Some(2 * GIB),
+        other_bytes: Some(4 * GIB),
+    }
+}
+
+#[test]
+fn memory_box_shows_title_labels_and_the_estimated_marks() {
+    let out = dump_of(130, 8, |f| {
+        render_memory(f, f.area(), &mem_32g(), 60 * SEC, &tc())
+    });
+    assert!(out.contains("Unified memory"), "{out}");
+    assert!(out.contains("18.00 GiB / 32.00 GiB"), "{out}");
+    assert!(out.contains("48 % of GPU budget"), "{out}"); // 12 of 25 GiB
+    assert!(out.contains("long-lived~ 8.00 GiB"), "{out}");
+    assert!(out.contains("working~ 4.00 GiB"), "{out}");
+    assert!(out.contains("process~ 2.00 GiB"), "{out}");
+    assert!(out.contains("other 4.00 GiB"), "{out}");
+    assert!(out.contains("3.00 GiB reusable (MLX cache)"), "{out}");
+    assert!(out.contains('▼'), "{out}");
+}
+
+#[test]
+fn bar_cells_are_proportional_to_bytes() {
+    let p = tc();
+    let buf = buffer_of(130, 8, |f| {
+        render_memory(f, f.area(), &mem_32g(), 60 * SEC, &p)
+    });
+    let y = row_containing_color(&buf, p.free());
+    let inner = 128i64; // 130 minus the two borders
+    let near = |got: i64, want: i64| (got - want).abs() <= 1;
+    assert!(near(
+        count_in_row(&buf, y, p.tile(Role::LongLived, 60 * SEC)),
+        inner * 8 / 32
+    ));
+    assert!(near(
+        count_in_row(&buf, y, p.tile(Role::Working, 60 * SEC)),
+        inner * 4 / 32
+    ));
+    assert!(near(
+        count_in_row(&buf, y, p.process_rest()),
+        inner * 2 / 32
+    ));
+    assert!(near(count_in_row(&buf, y, p.other()), inner * 4 / 32));
+    assert!(near(count_in_row(&buf, y, p.free()), inner * 14 / 32));
+}
+
+#[test]
+fn the_budget_marker_sits_above_the_budget_column() {
+    let buf = buffer_of(130, 8, |f| {
+        render_memory(f, f.area(), &mem_32g(), 60 * SEC, &tc())
+    });
+    let text = dump(&buf);
+    let line = text.lines().find(|l| l.contains('▼')).unwrap();
+    let column = line.chars().position(|c| c == '▼').unwrap() as i64;
+    // 25 of 32 GiB across 128 inner cells, plus the left border.
+    assert!((column - (1 + 128 * 25 / 32)).abs() <= 1, "column {column}");
+}
+
+#[test]
+fn small_buffers_are_drawn_beside_the_tiles_of_their_role() {
+    let p = tc();
+    let mut mem = mem_32g();
+    mem.small_count = 1200;
+    mem.small_bytes = 3 * GIB;
+    mem.small_long_lived_bytes = 2 * GIB;
+    mem.buffers_bytes = 15 * GIB;
+    mem.long_lived_bytes = 10 * GIB;
+    let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 60 * SEC, &p));
+    let y = row_containing_color(&buf, p.free());
+    let cells = |c| count_in_row(&buf, y, c);
+    assert!((cells(p.small(Role::LongLived)) - 128 * 2 / 32).abs() <= 1);
+    assert!((cells(p.small(Role::Working)) - 128 / 32).abs() <= 1);
+    // Left to right: long-lived tiles, their small ones, working tiles,
+    // their small ones — each colour's area is that role's bytes.
+    let first = |c| {
+        (0..130)
+            .find(|x| fg_or_bg_at(&buf, *x, y) == c)
+            .unwrap_or_else(|| panic!("{c:?} missing"))
+    };
+    let order = [
+        first(p.tile(Role::LongLived, 60 * SEC)),
+        first(p.small(Role::LongLived)),
+        first(p.tile(Role::Working, 60 * SEC)),
+        first(p.small(Role::Working)),
+        first(p.process_rest()),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    let out = dump(&buf);
+    assert!(out.contains("long-lived~ 10.00 GiB"), "{out}");
+    assert!(out.contains("working~ 5.00 GiB"), "{out}");
+    assert!(out.contains("of which 1200 small 3.00 GiB"), "{out}");
+}
+
+#[test]
+fn buffers_allocated_before_the_tui_attached_are_drawn_and_counted() {
+    // Attached mid-run: one 1 GiB buffer seen, while the device reports
+    // 11 GiB allocated. The 10 GiB never seen are real memory.
+    let p = tc();
+    let mut mem = mem_32g();
+    mem.tiles.truncate(1);
+    mem.tiles[0].bytes = GIB;
+    mem.buffers_bytes = GIB;
+    mem.long_lived_bytes = GIB;
+    mem.unseen_bytes = 10 * GIB;
+    mem.cache_bytes = None;
+    mem.budget_bytes = Some(24 * GIB);
+    let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 60 * SEC, &p));
+    let out = dump(&buf);
+    assert!(out.contains("46 % of GPU budget"), "{out}"); // 11 of 24 GiB
+    assert!(out.contains("17.00 GiB / 32.00 GiB"), "{out}"); // 1 + 10 + 2 + 4
+    assert!(out.contains("before attach 10.00 GiB"), "{out}");
+    let y = row_containing_color(&buf, p.free());
+    assert!((count_in_row(&buf, y, p.unseen()) - 128 * 10 / 32).abs() <= 1);
+}
+
+#[test]
+fn without_a_system_sample_the_title_does_not_pass_the_process_off_as_the_machine() {
+    let mut mem = mem_32g();
+    mem.other_bytes = None;
+    let out = dump_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &tc()));
+    assert!(
+        out.contains("Unified memory — process 14.00 GiB / 32.00 GiB"),
+        "{out}"
+    );
+}
+
+#[test]
+fn unknown_other_is_never_drawn_as_free() {
+    let p = tc();
+    let mut mem = mem_32g();
+    mem.other_bytes = None;
+    let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 60 * SEC, &p));
+    assert!(dump(&buf).contains("other ?"), "{}", dump(&buf));
+    let y = row_containing_color(&buf, p.unknown());
+    assert_eq!(count_in_row(&buf, y, p.free()), 0);
+    // Everything past the process is unknown: 32 - 12 - 2 = 18 GiB.
+    assert!((count_in_row(&buf, y, p.unknown()) - 128 * 18 / 32).abs() <= 1);
+}
+
+#[test]
+fn old_sessions_scale_to_the_gpu_budget_and_say_so() {
+    let mut mem = mem_32g();
+    mem.scale = Scale::GpuBudget;
+    mem.scale_bytes = 25 * GIB;
+    mem.other_bytes = None;
+    let out = dump_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &tc()));
+    assert!(out.contains("GPU budget"), "{out}");
+    assert!(out.contains("12.00 GiB / 25.00 GiB"), "{out}");
+    assert!(out.contains("machine RAM not recorded"), "{out}");
+    assert!(!out.contains("Unified memory"), "{out}");
+    // Against the budget only the buffers count: the rest of the bar is
+    // headroom, and the process and the machine are not on this scale.
+    let p = tc();
+    let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &p));
+    let y = row_containing_color(&buf, p.free());
+    assert!((count_in_row(&buf, y, p.free()) - 128 * 13 / 25).abs() <= 1);
+    assert_eq!(count_in_row(&buf, y, p.unknown()), 0);
+    assert_eq!(count_in_row(&buf, y, p.process_rest()), 0);
+    assert!(!out.contains("other") && !out.contains("process"), "{out}");
+}
+
+#[test]
+fn no_samples_yet_shows_a_waiting_title_and_no_bar() {
+    let p = tc();
+    let mem = FlowModel::new(None).memory();
+    let buf = buffer_of(80, 6, |f| render_memory(f, f.area(), &mem, 0, &p));
+    assert!(dump(&buf).contains("waiting for samples"));
+    for y in 0..6 {
+        assert_eq!(count_in_row(&buf, y, p.free()), 0);
+    }
+}
+
+#[test]
+fn no_cache_figure_means_no_bracket() {
+    let mut mem = mem_32g();
+    mem.cache_bytes = None;
+    let out = dump_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &tc()));
+    assert!(!out.contains("reusable"), "{out}");
+    mem.cache_bytes = Some(0);
+    let out = dump_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &tc()));
+    assert!(!out.contains("reusable"), "{out}");
+}
+
+#[test]
+fn rendering_never_panics_at_any_size_or_with_thousands_of_tiles() {
+    let mut mem = mem_32g();
+    mem.tiles = (0..3500)
+        .map(|i| Tile {
+            buffer_id: i,
+            bytes: 16 * MIB,
+            born_ns: i,
+            role: Role::Working,
+        })
+        .collect();
+    mem.buffers_bytes = 3500 * 16 * MIB;
+    for (w, h) in [
+        (1, 1),
+        (2, 3),
+        (3, 3),
+        (10, 4),
+        (40, 10),
+        (80, 24),
+        (300, 80),
+    ] {
+        for depth in [ColorDepth::TrueColor, ColorDepth::Indexed256] {
+            let p = Palette::new(depth);
+            let _ = dump_of(w, h, |f| render_memory(f, f.area(), &mem, SEC, &p));
+        }
+    }
+    // Degenerate maps.
+    let mut zero = mem_32g();
+    zero.scale_bytes = 0;
+    let _ = dump_of(80, 8, |f| render_memory(f, f.area(), &zero, SEC, &tc()));
+    let mut over = mem_32g();
+    over.buffers_bytes = 64 * GIB;
+    over.tiles[0].bytes = 60 * GIB;
+    let _ = dump_of(80, 8, |f| render_memory(f, f.area(), &over, SEC, &tc()));
+}
+
+#[test]
+fn recent_tiles_are_brighter_and_256_colour_uses_only_indexed_colours() {
+    let p = tc();
+    assert_ne!(p.tile(Role::Working, 0), p.tile(Role::Working, 60 * SEC));
+    assert_eq!(
+        p.tile(Role::Working, 10 * SEC),
+        p.tile(Role::Working, 60 * SEC)
+    );
+    assert_ne!(
+        p.tile(Role::LongLived, 60 * SEC),
+        p.tile(Role::Working, 60 * SEC)
+    );
+    assert!(matches!(p.tile(Role::Working, 0), Color::Rgb(..)));
+    let q = Palette::new(ColorDepth::Indexed256);
+    assert_eq!(q.depth(), ColorDepth::Indexed256);
+    for c in [
+        q.tile(Role::LongLived, 0),
+        q.tile(Role::Working, SEC),
+        q.tile(Role::Working, 60 * SEC),
+        q.small(Role::LongLived),
+        q.small(Role::Working),
+        q.other(),
+        q.unknown(),
+        q.free(),
+        q.process_rest(),
+    ] {
+        assert!(matches!(c, Color::Indexed(_)), "{c:?}");
+    }
+}
+
+#[test]
+fn every_segment_colour_is_distinct() {
+    for depth in [ColorDepth::TrueColor, ColorDepth::Indexed256] {
+        let p = Palette::new(depth);
+        let colours = [
+            p.tile(Role::LongLived, 60 * SEC),
+            p.tile(Role::Working, 60 * SEC),
+            p.small(Role::LongLived),
+            p.small(Role::Working),
+            p.process_rest(),
+            p.other(),
+            p.unknown(),
+            p.free(),
+        ];
+        for (i, a) in colours.iter().enumerate() {
+            for b in &colours[i + 1..] {
+                assert_ne!(a, b, "{depth:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn files_box_lists_names_and_survives_non_ascii_and_narrow_widths() {
+    let files = vec![
+        OpenedFile {
+            name: "modèle-très-long-nom-de-fichier-qui-déborde.safetensors".into(),
+            size_bytes: 3_924_000_000,
+            opened_ns: 2,
+        },
+        OpenedFile {
+            name: "vae.safetensors".into(),
+            size_bytes: 2_273_000_000,
+            opened_ns: 1,
+        },
+    ];
+    let out = dump_of(40, 6, |f| render_files(f, f.area(), &files));
+    assert!(out.contains("SSD"), "{out}");
+    assert!(out.contains("vae.safetensors"), "{out}");
+    assert!(
+        out.contains("3.65 GiB") && out.contains("2.12 GiB"),
+        "{out}"
+    );
+    assert!(out.contains('…'), "{out}"); // the long name is cut, not wrapped
+    let first = out.lines().position(|l| l.contains("modèle")).unwrap();
+    let second = out.lines().position(|l| l.contains("vae")).unwrap();
+    assert!(first < second, "most recent first:\n{out}");
+    for w in [1, 2, 5, 12] {
+        let _ = dump_of(w, 5, |f| render_files(f, f.area(), &files));
+    }
+    let empty = dump_of(40, 6, |f| render_files(f, f.area(), &[]));
+    assert!(empty.contains("no model file opened yet"), "{empty}");
+}
+
+// ---- the whole view: layout, header, GPU box, lanes, step card ----
+
+/// One recording, 60 s: two model files opened, memory climbing to 12 GiB
+/// of a 24 GiB budget, the GPU busy from 20 s on, a `denoise` scope open
+/// since 10 s whose third `UNet` pass is running.
+fn sample_session() -> Vec<Event> {
+    let mut events = vec![
+        started(0, S, Some(100)),
+        model_load(SEC, "/hub/vae.safetensors", 2 * GIB),
+        model_load(2 * SEC, "/hub/unet.safetensors", 4 * GIB),
+        alloc(3 * SEC, 1, 8 * GIB),
+        alloc(4 * SEC, 2, 2 * GIB),
+        entered(5 * SEC, 50, None, "load"),
+        returned(9 * SEC, 50),
+        entered(10 * SEC, 100, None, "denoise"),
+        mark(12 * SEC, "warm"),
+    ];
+    for t in 0..=60u64 {
+        let allocated = (t.min(30) * 12 * GIB) / 30;
+        events.push(devmem(t * SEC, allocated, 24 * GIB));
+    }
+    for (i, call) in [201u64, 202, 203].iter().enumerate() {
+        let t = (20 + i as u64 * 10) * SEC;
+        events.push(entered(t, *call, Some(100), "UNet"));
+        events.push(committed(t + 1, *call));
+        events.push(scheduled(t + 2, *call));
+        if i < 2 {
+            events.push(completed(t + 9 * SEC, *call));
+            events.push(returned(t + 9 * SEC + 1, *call));
+        }
+    }
+    events.push(alloc(45 * SEC, 3, 2 * GIB));
+    events.push(mlx_poll(50 * SEC, 9 * GIB, 3 * GIB));
+    events.push(footprint(55 * SEC, 100, 14 * GIB));
+    events.push(mark(60 * SEC, "end of sample"));
+    events.sort_by_key(|e| e.ts_mono_ns);
+    events
+}
+
+fn replay_set() -> FlowSet {
+    FlowSet::rebuild(
+        FollowMode::Replay,
+        Some(machine(32 * GIB)),
+        &sample_session(),
+    )
+}
+
+fn ctx_replay() -> FlowCtx<'static> {
+    FlowCtx {
+        mode_label: "replay",
+        replay: Some((60 * SEC, 60 * SEC)),
+        whole: None,
+    }
+}
+
+fn ctx_live() -> FlowCtx<'static> {
+    FlowCtx {
+        mode_label: "live",
+        replay: None,
+        whole: None,
+    }
+}
+
+/// Column of the time cursor on the lanes' ruler.
+fn cursor_column(buffer: &Buffer) -> u16 {
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            if buffer[(x, y)].symbol() == "▾" {
+                return x;
+            }
+        }
+    }
+    panic!("no cursor in:\n{}", dump(buffer));
+}
+
+fn flow(w: u16, h: u16, set: &FlowSet, ui: &UiState, ctx: FlowCtx) -> (bool, Buffer) {
+    let mut drawn = false;
+    let buf = buffer_of(w, h, |f| {
+        drawn = render_flow(f, f.area(), set, ui, ctx, &tc());
+    });
+    if std::env::var_os("SMELTR_SHOW").is_some() {
+        println!("{}", dump(&buf));
+    }
+    (drawn, buf)
+}
+
+#[test]
+fn layout_thresholds() {
+    assert_eq!(layout_for(100, 28), FlowLayout::Full);
+    assert_eq!(layout_for(99, 28), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(100, 27), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(60, 12), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(59, 12), FlowLayout::TooSmall);
+    assert_eq!(layout_for(60, 11), FlowLayout::TooSmall);
+    assert_eq!(layout_for(0, 0), FlowLayout::TooSmall);
+}
+
+#[test]
+fn ordinals() {
+    for (n, s) in [
+        (1, "1st"),
+        (2, "2nd"),
+        (3, "3rd"),
+        (4, "4th"),
+        (11, "11th"),
+        (12, "12th"),
+        (13, "13th"),
+        (21, "21st"),
+        (22, "22nd"),
+        (101, "101st"),
+        (111, "111th"),
+        (112, "112th"),
+    ] {
+        assert_eq!(ordinal(n), s);
+    }
+}
+
+#[test]
+fn full_layout_shows_every_part_for_a_replayed_recording() {
+    let ui = UiState::rebuild(&sample_session());
+    let (drawn, buf) = flow(140, 40, &replay_set(), &ui, ctx_replay());
+    assert!(drawn);
+    let out = dump(&buf);
+    for needle in [
+        "flow · replay · 00000000",
+        "SSD",
+        "unet.safetensors",
+        "Unified memory",
+        "GPU",
+        "% busy",
+        "in flight",
+        "memory",
+        "gpu",
+        "scopes",
+        "load",
+        "denoise",
+        "▸ denoise · UNet · 3rd pass",
+        "3.00 GiB reusable in the MLX cache",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+    }
+    assert!(
+        !out.contains("CPU"),
+        "the CPU box arrives in step 2:\n{out}"
+    );
+}
+
+#[test]
+fn lanes_only_layout_drops_the_boxes() {
+    let (drawn, buf) = flow(80, 20, &replay_set(), &UiState::default(), ctx_replay());
+    assert!(drawn);
+    let out = dump(&buf);
+    assert!(out.contains("scopes") && out.contains("memory") && out.contains("gpu"));
+    assert!(out.contains("▸ denoise"), "{out}");
+    assert!(
+        !out.contains("Unified memory") && !out.contains("SSD"),
+        "{out}"
+    );
+}
+
+#[test]
+fn too_small_draws_nothing_and_returns_false() {
+    let (drawn, buf) = flow(40, 10, &replay_set(), &UiState::default(), ctx_replay());
+    assert!(!drawn);
+    assert!(dump(&buf).trim().is_empty());
+}
+
+#[test]
+fn an_idle_live_tui_says_it_is_waiting() {
+    let mut set = FlowSet::new(FollowMode::Live, Some(machine(32 * GIB)));
+    set.ingest(&vm(1, 4 * GIB, 4 * GIB, 0));
+    let (drawn, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    assert!(drawn);
+    let out = dump(&buf);
+    assert!(out.contains("Waiting for a recording"), "{out}");
+    assert!(out.contains("smeltr record -- <command>"), "{out}");
+    assert!(out.contains("8.00 GiB / 32.00 GiB in use"), "{out}");
+    // Nothing known about the machine: no made-up figure.
+    let bare = FlowSet::new(FollowMode::Live, None);
+    let (_, buf) = flow(120, 30, &bare, &UiState::default(), ctx_live());
+    assert!(dump(&buf).contains("Waiting for a recording"));
+    assert!(!dump(&buf).contains("in use"));
+}
+
+#[test]
+fn header_reports_ended_and_several_recordings() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&started(1, Uuid::from_u128(2), Some(1)));
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(out.contains("flow · live · 00000000"), "{out}");
+    assert!(!out.contains("ended") && !out.contains("n: next"), "{out}");
+    set.ingest(&started(2, Uuid::from_u128(3), Some(2)));
+    set.ingest(&ended(3, Uuid::from_u128(3)));
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(
+        out.contains("· ended") && out.contains("2/2 (n: next)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn replay_cursor_sits_at_the_scrub_position_and_live_cursor_at_now() {
+    let set = replay_set();
+    let at = |pos: u64| {
+        let ctx = FlowCtx {
+            mode_label: "replay",
+            replay: Some((pos, 60 * SEC)),
+            whole: None,
+        };
+        i64::from(cursor_column(
+            &flow(120, 30, &set, &UiState::default(), ctx).1,
+        ))
+    };
+    let (start, quarter, half, end) = (at(0), at(15 * SEC), at(30 * SEC), at(60 * SEC));
+    assert!(start < quarter && quarter < half && half < end);
+    assert!(((half - start) - (end - half)).abs() <= 1, "linear in time");
+    assert!(
+        end >= 118,
+        "the end of the session is the right edge: {end}"
+    );
+
+    let mut live = FlowSet::new(FollowMode::Live, None);
+    for e in sample_session() {
+        live.ingest(&e);
+    }
+    let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
+    assert!(dump(&buf).contains("now"), "{}", dump(&buf));
+    assert!(cursor_column(&buf) >= 118);
+}
+
+#[test]
+fn a_live_recording_younger_than_the_window_is_labelled_with_its_own_age() {
+    // Timestamps count from the start of the recording: 60 s in, the lanes
+    // span one minute, not the two the window allows.
+    let mut live = FlowSet::new(FollowMode::Live, None);
+    for e in sample_session() {
+        live.ingest(&e);
+    }
+    let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(out.contains("-01:00") && !out.contains("-02:00"), "{out}");
+    // Past the window, it is the window.
+    live.ingest(&mark(500 * SEC, "later"));
+    let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
+    assert!(dump(&buf).contains("-02:00"), "{}", dump(&buf));
+}
+
+#[test]
+fn in_replay_the_lanes_cover_the_whole_session_not_only_what_was_played() {
+    // The model holds the events up to the scrub position; the timeline
+    // must still show what lies ahead, or it cannot be used to seek.
+    let events = sample_session();
+    let upto = events.partition_point(|e| e.ts_mono_ns <= 15 * SEC);
+    let played = FlowSet::rebuild(FollowMode::Replay, None, &events[..upto]);
+    let whole = replay_set();
+    let late_gpu_ink = |ctx: FlowCtx| {
+        let (_, buf) = flow(80, 20, &played, &UiState::default(), ctx);
+        let text = dump(&buf);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("gpu"))
+            .unwrap()
+            .to_string();
+        row.chars()
+            .skip(60)
+            .filter(|c| "▁▂▃▄▅▆▇█".contains(*c))
+            .count()
+    };
+    let at_15s = |whole| FlowCtx {
+        mode_label: "replay",
+        replay: Some((15 * SEC, 60 * SEC)),
+        whole,
+    };
+    assert_eq!(late_gpu_ink(at_15s(None)), 0);
+    assert!(late_gpu_ink(at_15s(Some(&whole))) > 10);
+    // The boxes and the step card still show the scrub position.
+    let (_, buf) = flow(80, 20, &played, &UiState::default(), at_15s(Some(&whole)));
+    assert!(dump(&buf).contains("▸ denoise"), "{}", dump(&buf));
+    assert!(!dump(&buf).contains("UNet"), "no pass has started at 15 s");
+}
+
+#[test]
+fn the_memory_lane_rises_with_allocation_and_the_gpu_lane_with_work() {
+    // Lanes-only at 80x20: find each lane's rows by its gutter label, then
+    // compare how much ink the first and second halves carry.
+    let (_, buf) = flow(80, 20, &replay_set(), &UiState::default(), ctx_replay());
+    let text = dump(&buf);
+    let rows: Vec<&str> = text.lines().collect();
+    let lane = |label: &str| {
+        let top = rows
+            .iter()
+            .position(|r| r.trim_start().starts_with(label))
+            .unwrap();
+        let bottom = top
+            + 1
+            + rows[top + 1..]
+                .iter()
+                .position(|r| {
+                    let t = r.trim_start();
+                    t.starts_with("gpu") || t.starts_with("scopes")
+                })
+                .unwrap();
+        let ink = |from: usize, to: usize| {
+            rows[top..bottom]
+                .iter()
+                .flat_map(|r| r.chars().skip(from).take(to - from))
+                .filter(|c| "▁▂▃▄▅▆▇█".contains(*c))
+                .count()
+        };
+        (ink(10, 30), ink(60, 80))
+    };
+    let (early, late) = lane("memory");
+    assert!(late > early, "memory: {early} then {late}\n{text}");
+    let (early, late) = lane("gpu");
+    assert_eq!(early, 0, "the GPU is idle for the first 20 s\n{text}");
+    assert!(late > 0, "{text}");
+}
+
+#[test]
+fn gpu_box_names_the_top_kernel_when_ops_were_recorded() {
+    use smeltr_core::event::{OpSample, Payload, Source};
+    let mut events = sample_session();
+    let op = |name: &str, gpu_ns: u64| OpSample {
+        name: name.into(),
+        symbol: None,
+        gpu_ns,
+        count: 1,
+        apportioned_ns: None,
+    };
+    events.push(ev(
+        59 * SEC,
+        S,
+        Source::MetalHook,
+        Some(100),
+        Payload::MetalCbOps {
+            cb_id: 203,
+            ops: vec![op("conv2d", 750), op("matmul", 250)],
+        },
+    ));
+    events.sort_by_key(|e| e.ts_mono_ns);
+    let ui = UiState::rebuild(&events);
+    let (_, buf) = flow(140, 40, &replay_set(), &ui, ctx_replay());
+    assert!(dump(&buf).contains("conv2d 75 %"), "{}", dump(&buf));
+    // Without op samples the box makes no claim.
+    let (_, buf) = flow(140, 40, &replay_set(), &UiState::default(), ctx_replay());
+    assert!(!dump(&buf).contains("conv2d"));
+}
+
+#[test]
+fn step_card_without_a_scope_says_so() {
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &[alloc(1, 1, 64 * MIB)]);
+    let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
+    assert!(dump(&buf).contains("▸ no scope open"), "{}", dump(&buf));
+}
+
+fn scopes_row(buffer: &Buffer) -> String {
+    dump(buffer)
+        .lines()
+        .find(|l| l.starts_with("scopes"))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_scope_too_short_for_its_name_is_named_in_the_gap_after_it() {
+    // Auto-wrapped module calls last milliseconds: narrower than one cell.
+    let events = vec![
+        entered(10 * SEC, 1, None, "UNet"),
+        returned(10 * SEC + 1, 1),
+        entered(40 * SEC, 2, None, "Decoder"),
+        returned(40 * SEC + 1, 2),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_replay());
+    let row = scopes_row(&buf);
+    assert!(row.contains("┤UNet") && row.contains("┤Decoder"), "{row}");
+}
+
+#[test]
+fn a_name_in_the_gap_never_runs_into_the_next_scope() {
+    let long = "A".repeat(80);
+    let events = vec![
+        entered(10 * SEC, 1, None, &long),
+        returned(10 * SEC + 1, 1),
+        entered(13 * SEC, 2, None, "B"),
+        returned(13 * SEC + 1, 2),
+        entered(30 * SEC, 3, None, "wide-enough"),
+        returned(50 * SEC, 3),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_replay());
+    let row = scopes_row(&buf);
+    // 3 s is about five cells: the long name is cut before the next tick.
+    assert!(row.matches('A').count() <= 5, "{row}");
+    assert!(row.contains("┤B"), "{row}");
+    assert!(row.contains("wide-enough─") && row.contains("─┤"), "{row}");
+}
+
+#[test]
+fn between_scopes_the_step_card_names_the_last_one() {
+    let events = vec![
+        entered(SEC, 1, None, "UNet"),
+        returned(2 * SEC, 1),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
+    assert!(
+        dump(&buf).contains("▸ no scope open · last: UNet"),
+        "{}",
+        dump(&buf)
+    );
+}
+
+#[test]
+fn long_and_non_ascii_scope_names_are_cut_not_overflowed() {
+    let name = "étape-de-débruitage-".repeat(20);
+    let events = vec![entered(SEC, 1, None, &name), mark(60 * SEC, "end")];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    for (w, h) in [(60, 12), (100, 28), (140, 40)] {
+        let (drawn, buf) = flow(w, h, &set, &UiState::default(), ctx_replay());
+        assert!(drawn);
+        assert!(dump(&buf).contains('…'), "{}", dump(&buf));
+    }
+}
+
+#[test]
+fn flow_view_never_panics_across_sizes() {
+    let set = replay_set();
+    let ui = UiState::rebuild(&sample_session());
+    for w in [1u16, 20, 59, 60, 61, 99, 100, 101, 250] {
+        for h in [1u16, 11, 12, 13, 27, 28, 29, 90] {
+            let _ = flow(w, h, &set, &ui, ctx_replay());
+            let _ = flow(w, h, &set, &ui, ctx_live());
+        }
+    }
+    // An empty replay and a zero-length session.
+    let empty = FlowSet::new(FollowMode::Replay, None);
+    let zero = FlowCtx {
+        mode_label: "replay",
+        replay: Some((0, 0)),
+        whole: None,
+    };
+    let _ = flow(120, 30, &empty, &UiState::default(), zero);
+    let one = FlowSet::rebuild(FollowMode::Replay, None, &[mark(5, "only")]);
+    let _ = flow(120, 30, &one, &UiState::default(), zero);
+}
+
+// ---- through the app's top-level render ----
+
+fn app_frame(w: u16, h: u16, flow: bool, status: Option<&str>) -> String {
+    let set = replay_set();
+    let ui = UiState::rebuild(&sample_session());
+    let palette = tc();
+    let ctx = RenderCtx {
+        focus: Panel::Timeline,
+        paused: false,
+        mode_label: "replay",
+        show_hot_kernels: false,
+        show_models: false,
+    };
+    let overlay = RenderOverlay {
+        status,
+        replay: Some(ReplayGauge {
+            playing: true,
+            at_end: false,
+            position_ns: 30 * SEC,
+            duration_ns: 60 * SEC,
+        }),
+        flow: flow.then_some(FlowOverlay {
+            set: &set,
+            whole: None,
+            palette: &palette,
+        }),
+        ..Default::default()
+    };
+    dump_of(w, h, |f| render(f, &ui, ctx, overlay))
+}
+
+#[test]
+fn the_app_draws_the_flow_view_under_its_usual_header() {
+    let out = app_frame(140, 44, true, None);
+    assert!(out.contains("smeltr · replay"), "{out}");
+    assert!(out.contains("▶ 00:30 / 01:00"), "the replay gauge:\n{out}");
+    assert!(out.contains("flow · replay · 00000000"), "{out}");
+    assert!(
+        out.contains("Unified memory") && out.contains("▸ denoise"),
+        "{out}"
+    );
+    assert!(!out.contains("Metal CBs"), "{out}");
+    assert!(!out.contains("too small"), "{out}");
+}
+
+#[test]
+fn without_the_flow_overlay_the_classic_panels_are_unchanged() {
+    let out = app_frame(140, 44, false, None);
+    assert!(
+        out.contains("Metal CBs") && !out.contains("flow ·"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_terminal_too_small_for_the_flow_view_keeps_the_classic_panels_and_says_why() {
+    let out = app_frame(110, 14, true, None);
+    assert!(out.contains("Metal CBs"), "{out}");
+    assert!(
+        out.contains("terminal too small for the flow view (needs 60x15)"),
+        "{out}"
+    );
+    assert!(!out.contains("flow · replay"), "{out}");
+    // A status already on screen stays in the title.
+    let out = app_frame(140, 14, true, Some("snapshot saved"));
+    assert!(
+        out.contains("snapshot saved") && out.contains("too small"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_too_small_notice_is_readable_on_the_narrow_terminal_that_causes_it() {
+    // The title is cut long before a status at its end: the notice has a
+    // line of its own.
+    let out = app_frame(58, 20, true, None);
+    assert!(
+        out.contains("terminal too small for the flow view (needs 60x15)"),
+        "{out}"
+    );
+    let out = app_frame(40, 20, true, None);
+    assert!(
+        out.contains("terminal too small for the flow view"),
+        "{out}"
+    );
+    // Without the flow view asked for, nothing is said.
+    assert!(!app_frame(58, 20, false, None).contains("too small"));
+}
