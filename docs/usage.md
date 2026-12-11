@@ -99,7 +99,7 @@ smeltr daemon uninstall
 
 | Tool | When | What |
 |---|---|---|
-| `smeltr tui` | During or after a run | Live UI: event feed, timeline, queue depth, MLX memory; press `K` to toggle a rolling top-5 hot-kernels panel |
+| `smeltr tui` | During or after a run | Live UI: event feed, timeline, queue depth, MLX memory; press `K` to toggle a rolling top-5 hot-kernels panel, `f` for the flow view (memory map, GPU occupancy, scopes) |
 | `smeltr sessions ls` | After | List sessions on disk |
 | `smeltr sessions show <id>` | After | Session metadata, then every event, one per line |
 | `smeltr memory <id> \| --last [--timeline]` | After | Per-scope memory, process footprint, MLX allocator; `--timeline` for per-bucket peaks and over-budget windows (`--bucket` seconds) |
@@ -121,6 +121,62 @@ with a progress bar.
 **Daemon restarts** (live mode): the TUI reconnects automatically with backoff and
 shows a persistent `daemon disconnected — reconnecting (attempt N)` banner until
 the connection is back.
+
+### TUI flow view — what is in memory, what the GPU is doing
+
+Press `f` in either mode to replace the panels with the flow view; `f` again brings
+them back. It follows one traced process — in live mode the most recently started
+`smeltr record`; when several recordings are kept, `n` follows the next one. When a
+recording ends, its final state stays on screen until another starts.
+
+```
+flow · live · 88cdc564
+┌SSD — files opened──────┐┌Unified memory — 14.90 GiB / 32.00 GiB — 38 % of GPU budget──────┐
+│unet.safetensors 3.65 GiB││                                                   ▼            │
+│vae.safetensors  2.12 GiB││ long-lived │ working │small│process│ other │      free         │
+│                         ││■ long-lived~ 8.10 GiB  ■ working~ 2.00 GiB  ■ process …        │
+│                         ││        └─ 3.00 GiB reusable (MLX cache) ─┘                     │
+└─────────────────────────┘└────────────────────────────────────────────────────────────────┘
+┌GPU─────────────────────────────────────────────────────────────────────────────────────────┐
+│██████████████         62 % busy · 3 in flight · conv2d 41 %                                │
+└─────────────────────────────────────────────────────────────────────────────────────────────┘
+          -02:00            ▏                                                          now ▾
+memory    ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+                         ▂▄▆████████████████████████████████████████████████████████████████
+gpu                              ████████  █████████   ██████████████████████████████████████
+scopes        load───┤ denoise───────────────────────────────────────────────────────────────
+▸ denoise · UNet · 14th pass · 3.00 GiB reusable in the MLX cache
+```
+
+- **Unified memory** — the whole machine's RAM as one bar. Each Metal buffer of 16 MiB
+  or more is a tile: amber when it has lived more than 10 s (weights, typically), blue
+  otherwise, brighter when just allocated. Then come the smaller buffers as one block,
+  the rest of the traced process, the rest of the machine, and free memory. `▼` marks
+  the GPU budget (`recommendedMaxWorkingSetSize`).
+- **`~` marks an estimate.** Buffers carry no label: "long-lived" and "working" are
+  inferred from how long a buffer has been alive, not measured.
+- **The cache bracket gives a size, not a place.** MLX's reusable cache lives inside the
+  buffers, but which buffers it holds is not recorded.
+- **`other ?` and a striped tail** mean the session holds no system-wide memory sample
+  (a replayed recording never does): that part of the machine is unknown, not free.
+- **SSD — files opened** lists model files most recent first. MLX loads lazily, so this
+  is what was opened, not how much of it has reached memory.
+- **GPU** — the share of the last 5 s with a command buffer running, the command
+  buffers in flight, and the kernel with the most GPU time.
+- **Lanes** — device memory against the GPU budget (dashed line), GPU occupancy, and
+  top-level scopes, over the last two minutes in live mode or the whole session in
+  replay (the `▾` cursor follows the scrub position). `▏` on the ruler is a mark.
+- **Step card** (last line) — the scope the program is in, its current child, and which
+  pass of that child this is. No event carries a total, so none is shown.
+
+Sessions recorded before machine facts were kept in the metadata scale the bar to the
+GPU budget instead of the machine's RAM, and say so in the title. The full view needs
+100×28 under the 3-row header; from 60×12 only the lanes and the step card are drawn;
+below that the classic panels stay and the header says the terminal is too small.
+
+The map, the tiles, the lanes and the measured-versus-estimated tagging are inspired by
+[tensor-transit](https://github.com/imagilux/tensor-transit) (MIT), which replays
+hand-written scenarios; smeltr draws the same kind of picture from what it measured.
 
 ### Breakdown — recipe
 

@@ -85,6 +85,15 @@ Project: Metal/MLX observability tool for macOS Apple Silicon.
   `memory.rs` still accumulates per-sample into a `draining` list rather than
   matching windows — a different shape for a different question — but it
   takes `ASYNC_GRACE_NS` from the same place.
+- **TUI flow view**: `smeltr_tui::flow` is the model, `smeltr_tui::flow_view` draws it.
+  The model is pure and incremental: it must not import ratatui, must stay in bounded
+  memory (every collection is capped), and `rebuild(events)` must equal folding `ingest`
+  over the same events — replay rebuilds on every backward seek. It takes machine facts
+  from `SessionMetadata.machine` (stamped by the daemon via `smeltr_probes_vm::machine_info`),
+  never from the machine the TUI happens to run on in replay. `FlowSet` decides which
+  recording is shown; the ambient session is never one. Figures inferred rather than
+  measured (buffer roles) carry a `~`; memory nothing recorded tells us about is drawn
+  as unknown, never as free.
 - **Display formatting**: `smeltr_core::fmt` owns `binary_bytes` (GiB/MiB/KiB,
   for tables), `decimal_gb` (GB, for jetsam prose and GPU-budget figures the
   user compares against Apple's spec sheet), `truncate` (char-safe) and
