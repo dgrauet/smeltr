@@ -3,7 +3,10 @@
 mod flowkit;
 
 use flowkit::*;
-use smeltr_tui::flow::{FlowModel, MemoryMap, Role, Scale, FOOTPRINT_STALE_NS, LONG_LIVED_NS};
+use smeltr_tui::flow::{
+    FlowModel, GpuNow, MemoryMap, OpenedFile, Role, Scale, ScopeSegment, StepCard,
+    FOOTPRINT_STALE_NS, LONG_LIVED_NS, OPENED_FILES_CAP, SCOPE_SEGMENTS_CAP,
+};
 
 fn ids(mem: &MemoryMap) -> Vec<u64> {
     mem.tiles.iter().map(|t| t.buffer_id).collect()
@@ -186,6 +189,15 @@ fn rebuild_equals_incremental_ingest() {
         free(4, 1),
         footprint(5, 100, GIB),
         mlx_poll(6, 0, 4096),
+        model_load(7, "/hub/unet.safetensors", 3 * GIB),
+        entered(SEC, 100, None, "denoise"),
+        entered(SEC + 1, 200, Some(100), "UNet"),
+        committed(SEC + 2, 1),
+        scheduled(SEC + 3, 1),
+        mark(2 * SEC, "halfway"),
+        completed(3 * SEC, 1),
+        scheduled(4 * SEC, 2),
+        devmem(5 * SEC, 80 * MIB, 26 * GIB),
     ];
     let mut inc = FlowModel::new(None);
     for e in &events {
@@ -194,4 +206,258 @@ fn rebuild_equals_incremental_ingest() {
     let rebuilt = FlowModel::rebuild(None, &events);
     assert_eq!(rebuilt.memory(), inc.memory());
     assert_eq!(rebuilt.now_ns(), inc.now_ns());
+    assert_eq!(rebuilt.lanes(0, 10 * SEC, 40), inc.lanes(0, 10 * SEC, 40));
+    assert_eq!(rebuilt.gpu(), inc.gpu());
+    assert_eq!(rebuilt.step(), inc.step());
+    assert_eq!(rebuilt.files(), inc.files());
+    assert_eq!(rebuilt.span_ns(), Some((1, 5 * SEC)));
+}
+
+// ---- activity: GPU occupancy, scopes, step card, opened files, lanes ----
+
+#[test]
+fn gpu_busy_is_the_union_of_overlapping_command_buffers() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&scheduled(0, 1));
+    m.ingest(&scheduled(SEC / 4, 2));
+    m.ingest(&completed(SEC / 2, 1));
+    m.ingest(&completed(SEC, 2));
+    m.ingest(&mark(2 * SEC, "end"));
+    // 1 s busy out of the first second, not 1.25 s.
+    assert_eq!(m.lanes(0, 2 * SEC, 2).gpu_busy_permille, vec![1000, 0]);
+}
+
+#[test]
+fn a_gap_between_command_buffers_is_idle_time() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&scheduled(0, 1));
+    m.ingest(&completed(SEC / 2, 1));
+    m.ingest(&scheduled(SEC, 2));
+    m.ingest(&completed(2 * SEC, 2));
+    assert_eq!(m.lanes(0, 2 * SEC, 2).gpu_busy_permille, vec![500, 1000]);
+}
+
+#[test]
+fn a_completed_without_scheduled_falls_back_to_committed_and_unknown_is_ignored() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&committed(0, 1));
+    assert_eq!(m.gpu().in_flight, 1);
+    m.ingest(&completed(SEC, 1));
+    m.ingest(&completed(SEC, 77));
+    m.ingest(&mark(2 * SEC, "end"));
+    assert_eq!(m.lanes(0, 2 * SEC, 2).gpu_busy_permille, vec![1000, 0]);
+    assert_eq!(m.gpu().in_flight, 0);
+}
+
+#[test]
+fn committing_is_not_running() {
+    // MLX returns from eval before the GPU starts: a buffer waiting in the
+    // queue is in flight, but the GPU is not busy with it yet.
+    let mut m = FlowModel::new(None);
+    m.ingest(&committed(0, 1));
+    m.ingest(&scheduled(SEC, 1));
+    m.ingest(&completed(2 * SEC, 1));
+    assert_eq!(m.lanes(0, 2 * SEC, 2).gpu_busy_permille, vec![0, 1000]);
+}
+
+#[test]
+fn gpu_now_counts_an_open_interval_up_to_now() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&mark(0, "start"));
+    assert_eq!(
+        m.gpu(),
+        GpuNow {
+            in_flight: 0,
+            busy_permille_5s: 0
+        }
+    );
+    m.ingest(&scheduled(5 * SEC, 1));
+    m.ingest(&mark(10 * SEC, "tick"));
+    assert_eq!(
+        m.gpu(),
+        GpuNow {
+            in_flight: 1,
+            busy_permille_5s: 1000
+        }
+    );
+    // The lane shows the still-running buffer too.
+    assert_eq!(m.lanes(0, 10 * SEC, 2).gpu_busy_permille, vec![0, 1000]);
+}
+
+#[test]
+fn a_recycled_command_buffer_id_does_not_leave_the_gpu_busy_forever() {
+    // cb_id is a pointer Metal reuses; a lost completion must not pin the
+    // busy state.
+    let mut m = FlowModel::new(None);
+    m.ingest(&committed(0, 1));
+    m.ingest(&scheduled(0, 1));
+    m.ingest(&committed(SEC, 1)); // same id again: the first one is gone
+    m.ingest(&scheduled(SEC, 1));
+    m.ingest(&completed(2 * SEC, 1));
+    m.ingest(&mark(4 * SEC, "end"));
+    assert_eq!(m.gpu().in_flight, 0);
+    assert_eq!(m.lanes(2 * SEC, 4 * SEC, 1).gpu_busy_permille, vec![0]);
+}
+
+#[test]
+fn step_card_names_the_scope_and_counts_repeated_children() {
+    let mut m = FlowModel::new(None);
+    assert_eq!(m.step(), StepCard::default());
+    m.ingest(&entered(1, 100, None, "denoise"));
+    assert_eq!(
+        m.step(),
+        StepCard {
+            scope: Some("denoise".into()),
+            child: None,
+            child_occurrence: None
+        }
+    );
+    for (i, call) in [201u64, 202, 203].iter().enumerate() {
+        m.ingest(&entered(10 + i as u64 * 10, *call, Some(100), "UNet"));
+        if i < 2 {
+            m.ingest(&returned(15 + i as u64 * 10, *call));
+        }
+    }
+    assert_eq!(
+        m.step(),
+        StepCard {
+            scope: Some("denoise".into()),
+            child: Some("UNet".into()),
+            child_occurrence: Some(3)
+        }
+    );
+    m.ingest(&returned(40, 203));
+    m.ingest(&returned(41, 100));
+    assert_eq!(m.step(), StepCard::default());
+}
+
+#[test]
+fn children_are_counted_per_name_and_grandchildren_are_not_children() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&entered(1, 100, None, "pipeline"));
+    m.ingest(&entered(2, 201, Some(100), "Encoder"));
+    m.ingest(&returned(3, 201));
+    m.ingest(&entered(4, 202, Some(100), "UNet"));
+    m.ingest(&entered(5, 301, Some(202), "Conv2d")); // grandchild
+    assert_eq!(
+        m.step(),
+        StepCard {
+            scope: Some("pipeline".into()),
+            child: Some("UNet".into()),
+            child_occurrence: Some(1)
+        }
+    );
+}
+
+#[test]
+fn a_return_closes_the_call_it_names_not_the_stack_top() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&entered(1, 100, None, "a"));
+    m.ingest(&entered(2, 200, None, "b"));
+    m.ingest(&returned(3, 100));
+    m.ingest(&returned(4, 999)); // unknown: ignored
+    assert_eq!(
+        m.lanes(0, 10, 1).scopes,
+        vec![
+            ScopeSegment {
+                name: "a".into(),
+                start_ns: 1,
+                end_ns: Some(3)
+            },
+            ScopeSegment {
+                name: "b".into(),
+                start_ns: 2,
+                end_ns: None
+            }
+        ]
+    );
+    assert_eq!(m.step().scope.as_deref(), Some("b"));
+}
+
+#[test]
+fn lanes_only_list_scopes_and_marks_inside_the_range() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&entered(SEC, 1, None, "early"));
+    m.ingest(&returned(2 * SEC, 1));
+    m.ingest(&mark(3 * SEC, "m1"));
+    m.ingest(&entered(10 * SEC, 2, None, "late"));
+    m.ingest(&mark(11 * SEC, "m2"));
+    let lanes = m.lanes(5 * SEC, 12 * SEC, 4);
+    assert_eq!(
+        lanes
+            .scopes
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["late"]
+    );
+    assert_eq!(lanes.marks, vec![(11 * SEC, "m2".to_string())]);
+}
+
+#[test]
+fn opened_files_list_basenames_most_recent_first_and_unload_changes_nothing() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&model_load(1, "/cache/hub/unet.safetensors", 3_924_000_000));
+    m.ingest(&model_load(
+        2,
+        "/cache/hub/modèle/vae.safetensors",
+        2_273_000_000,
+    ));
+    m.ingest(&model_unload(3, "/cache/hub/unet.safetensors"));
+    assert_eq!(
+        m.files(),
+        &[
+            OpenedFile {
+                name: "vae.safetensors".into(),
+                size_bytes: 2_273_000_000,
+                opened_ns: 2
+            },
+            OpenedFile {
+                name: "unet.safetensors".into(),
+                size_bytes: 3_924_000_000,
+                opened_ns: 1
+            }
+        ]
+    );
+}
+
+#[test]
+fn memory_lane_reports_the_peak_per_column() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&devmem(0, 100, 1000));
+    m.ingest(&devmem(SEC / 8, 900, 1000));
+    m.ingest(&devmem(SEC, 200, 1000));
+    assert_eq!(m.lanes(0, 2 * SEC, 2).memory_bytes, vec![900, 200]);
+}
+
+#[test]
+fn scope_segments_and_files_are_capped() {
+    let mut m = FlowModel::new(None);
+    for i in 0..(SCOPE_SEGMENTS_CAP as u64 + 10) {
+        m.ingest(&entered(i * 2, i, None, "s"));
+        m.ingest(&returned(i * 2 + 1, i));
+    }
+    let scopes = m.lanes(0, u64::MAX, 1).scopes;
+    assert_eq!(scopes.len(), SCOPE_SEGMENTS_CAP);
+    assert_eq!(scopes[0].start_ns, 20); // the 10 oldest were dropped
+    for i in 0..(OPENED_FILES_CAP as u64 + 10) {
+        m.ingest(&model_load(i, "/a/f", 1));
+    }
+    assert_eq!(m.files().len(), OPENED_FILES_CAP);
+    assert_eq!(m.files()[0].opened_ns, OPENED_FILES_CAP as u64 + 9);
+}
+
+#[test]
+fn scopes_never_returned_do_not_grow_without_bound() {
+    let mut m = FlowModel::new(None);
+    for i in 0..10_000u64 {
+        m.ingest(&entered(i, i, None, "leak"));
+    }
+    assert!(m.lanes(0, u64::MAX, 1).scopes.len() <= SCOPE_SEGMENTS_CAP);
+    assert_eq!(m.step().scope.as_deref(), Some("leak"));
+}
+
+#[test]
+fn span_is_none_until_the_first_event() {
+    assert_eq!(FlowModel::new(None).span_ns(), None);
 }

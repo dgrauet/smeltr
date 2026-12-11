@@ -109,3 +109,105 @@ pub fn footprint(ts: u64, pid: u32, bytes: u64) -> Event {
         },
     )
 }
+
+pub fn committed(ts: u64, cb: u64) -> Event {
+    hook(
+        ts,
+        Payload::MetalCbCommitted {
+            cb_id: cb,
+            queue_id: 1,
+            queue_depth: 1,
+            label: None,
+        },
+    )
+}
+
+pub fn scheduled(ts: u64, cb: u64) -> Event {
+    hook(
+        ts,
+        Payload::MetalCbScheduled {
+            cb_id: cb,
+            queue_id: 1,
+        },
+    )
+}
+
+pub fn completed(ts: u64, cb: u64) -> Event {
+    hook(
+        ts,
+        Payload::MetalCbCompleted {
+            cb_id: cb,
+            queue_id: 1,
+            status: 4,
+            error_code: None,
+            error_domain: None,
+            in_flight_ns: 0,
+        },
+    )
+}
+
+pub fn entered(ts: u64, call: u64, parent: Option<u64>, qualname: &str) -> Event {
+    sidecar(
+        ts,
+        Payload::ModuleEntered {
+            module_call_id: call,
+            module_def_id: call,
+            qualname: qualname.into(),
+            class_name: qualname.into(),
+            parent_call_id: parent,
+            depth: u16::from(parent.is_some()),
+            fields: Default::default(),
+        },
+    )
+}
+
+pub fn returned(ts: u64, call: u64) -> Event {
+    sidecar(
+        ts,
+        Payload::ModuleReturned {
+            module_call_id: call,
+        },
+    )
+}
+
+pub fn model_load(ts: u64, path: &str, size: u64) -> Event {
+    sidecar(
+        ts,
+        Payload::ModelLoad {
+            path: path.into(),
+            size_bytes: size,
+            t_start_ns: ts,
+            t_end_ns: ts,
+            sha8: None,
+            framework: Some("mlx".into()),
+        },
+    )
+}
+
+pub fn model_unload(ts: u64, path: &str) -> Event {
+    sidecar(
+        ts,
+        Payload::ModelUnload {
+            path: path.into(),
+            t_ns: ts,
+            sha8: None,
+            tensor_count: None,
+            unread_count: None,
+            unread_keys: Vec::new(),
+            requested_path: None,
+        },
+    )
+}
+
+pub fn mark(ts: u64, label: &str) -> Event {
+    ev(
+        ts,
+        S,
+        Source::Mark,
+        None,
+        Payload::Mark {
+            label: label.into(),
+            fields: Default::default(),
+        },
+    )
+}
