@@ -2433,7 +2433,6 @@ dependencies = [
 name = "smeltr-core"
 version = "0.31.2"
 dependencies = [
- "anyhow",
  "ciborium",
  "crc32fast",
  "serde",
@@ -2565,7 +2564,6 @@ version = "0.31.2"
 dependencies = [
  "async-trait",
  "libc",
- "mach2",
  "smeltr-core",
  "smeltr-probes-core",
  "tokio",
