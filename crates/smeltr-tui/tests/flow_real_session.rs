@@ -44,6 +44,11 @@ fn the_flow_model_holds_on_a_recorded_session() {
     for ev in &events {
         set.ingest(ev);
         let model = set.followed().unwrap();
+        // A session seen from its first event has no buffer the model
+        // missed: nothing may be reported as allocated before attach.
+        if matches!(ev.payload, Payload::MetalDeviceMemSample { .. }) {
+            assert_eq!(model.memory().unseen_bytes, 0, "at {} ns", ev.ts_mono_ns);
+        }
         if matches!(
             ev.payload,
             Payload::MetalBufferAlloc { .. } | Payload::MetalBufferFree { .. }
@@ -191,6 +196,7 @@ fn the_flow_model_holds_on_a_recorded_session() {
         let ctx = FlowCtx {
             mode_label: "replay",
             replay: Some((midpoint - first, last - first)),
+            whole: None,
         };
         for (w, h) in [(150, 41), (80, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();

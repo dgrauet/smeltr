@@ -84,6 +84,11 @@ impl Palette {
         }
     }
 
+    /// Buffers allocated before the TUI attached: real, but never seen.
+    pub fn unseen(&self) -> Color {
+        self.pick((70, 112, 112), 66)
+    }
+
     /// The traced process beyond its Metal buffers.
     pub fn process_rest(&self) -> Color {
         self.pick((132, 96, 160), 97)

@@ -10,6 +10,11 @@ const GPU_NOW_WINDOW_NS: u64 = 5_000_000_000;
 /// Command buffers tracked at once. Far above any real queue depth; only a
 /// stream that loses completions gets there.
 const OPEN_CBS_CAP: usize = 4_096;
+/// A command buffer still open after this long lost its completion (ring
+/// drop, daemon reconnect): Metal's own watchdog kills GPU work far sooner.
+const CB_STALE_NS: u64 = 60_000_000_000;
+/// How often open command buffers are checked for staleness.
+const CB_SWEEP_NS: u64 = 5_000_000_000;
 /// Top-level scopes open at once.
 const OPEN_SCOPES_CAP: usize = 256;
 const MARKS_CAP: usize = 1_024;
@@ -62,6 +67,8 @@ pub struct OpenedFile {
 struct OpenCb {
     committed_ns: Option<u64>,
     scheduled: bool,
+    /// When it was first seen, to age it out if its completion is lost.
+    since_ns: u64,
 }
 
 /// GPU occupancy: the union of the intervals during which at least one
@@ -72,6 +79,7 @@ pub(super) struct GpuActivity {
     running: u32,
     busy_since: Option<u64>,
     busy_ns: Series,
+    last_sweep_ns: u64,
 }
 
 impl Default for GpuActivity {
@@ -81,12 +89,32 @@ impl Default for GpuActivity {
             running: 0,
             busy_since: None,
             busy_ns: Series::new(Merge::Sum),
+            last_sweep_ns: 0,
         }
     }
 }
 
 impl GpuActivity {
+    /// Drops command buffers whose completion never came, so one lost
+    /// event cannot leave the GPU reading as busy for the rest of the run.
+    fn sweep(&mut self, ts: u64) {
+        if ts.saturating_sub(self.last_sweep_ns) < CB_SWEEP_NS {
+            return;
+        }
+        self.last_sweep_ns = ts;
+        let stale: Vec<u64> = self
+            .open
+            .iter()
+            .filter(|(_, cb)| ts.saturating_sub(cb.since_ns) > CB_STALE_NS)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.forget(id, ts);
+        }
+    }
+
     pub(super) fn committed(&mut self, cb: u64, ts: u64) {
+        self.sweep(ts);
         // cb_id is a pointer Metal recycles: an id committed again while
         // still open means the earlier buffer's completion was lost.
         self.forget(cb, ts);
@@ -98,17 +126,20 @@ impl GpuActivity {
             OpenCb {
                 committed_ns: Some(ts),
                 scheduled: false,
+                since_ns: ts,
             },
         );
     }
 
     pub(super) fn scheduled(&mut self, cb: u64, ts: u64) {
+        self.sweep(ts);
         if self.open.len() >= OPEN_CBS_CAP && !self.open.contains_key(&cb) {
             self.reset(ts);
         }
         let entry = self.open.entry(cb).or_insert(OpenCb {
             committed_ns: None,
             scheduled: false,
+            since_ns: ts,
         });
         if entry.scheduled {
             return;

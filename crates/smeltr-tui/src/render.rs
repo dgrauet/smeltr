@@ -68,6 +68,8 @@ pub struct RenderOverlay<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct FlowOverlay<'a> {
     pub set: &'a crate::flow::FlowSet,
+    /// Replay: a model of the whole session, for the lanes.
+    pub whole: Option<&'a crate::flow::FlowSet>,
     pub palette: &'a crate::flow_view::Palette,
 }
 
@@ -132,6 +134,7 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
         let flow_ctx = crate::flow_view::FlowCtx {
             mode_label: ctx.mode_label,
             replay: overlay.replay.map(|g| (g.position_ns, g.duration_ns)),
+            whole: flow.whole,
         };
         if crate::flow_view::render_flow(frame, outer[1], flow.set, state, flow_ctx, flow.palette) {
             render_timeline(

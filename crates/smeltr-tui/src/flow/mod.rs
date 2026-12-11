@@ -114,6 +114,7 @@ impl FlowModel {
                 ..
             } => {
                 self.memory.set_budget(*recommended_max_bytes);
+                self.memory.device_sample(*allocated_bytes);
                 self.device_bytes.record(ts, *allocated_bytes);
             }
             Payload::MetalCbCommitted { cb_id, .. } => self.gpu.committed(*cb_id, ts),

@@ -45,14 +45,18 @@ pub fn layout_for(width: u16, height: u16) -> FlowLayout {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct FlowCtx {
+pub struct FlowCtx<'a> {
     pub mode_label: &'static str,
     /// Replay: `Some((position_ns, duration_ns))` relative to the session
     /// start. Live: `None`.
     pub replay: Option<(u64, u64)>,
+    /// Replay: a model of the whole session. The lanes are drawn from it,
+    /// so the timeline shows what lies ahead of the scrub position; the
+    /// boxes and the step card stay at that position.
+    pub whole: Option<&'a FlowSet>,
 }
 
-fn header(set: &FlowSet, ctx: FlowCtx) -> String {
+fn header(set: &FlowSet, ctx: FlowCtx<'_>) -> String {
     let mut header = format!("flow · {}", ctx.mode_label);
     if let Some(id) = set.followed_id() {
         let short: String = id.simple().to_string().chars().take(8).collect();
@@ -67,7 +71,7 @@ fn header(set: &FlowSet, ctx: FlowCtx) -> String {
     header
 }
 
-fn time_range(model: &FlowModel, ctx: FlowCtx) -> TimeRange {
+fn time_range(model: &FlowModel, ctx: FlowCtx<'_>) -> TimeRange {
     match ctx.replay {
         Some((position_ns, duration_ns)) => {
             let from_ns = model.span_ns().map_or(0, |(first, _)| first);
@@ -143,7 +147,7 @@ pub fn render_flow(
     area: Rect,
     set: &FlowSet,
     ui: &UiState,
-    ctx: FlowCtx,
+    ctx: FlowCtx<'_>,
     palette: &Palette,
 ) -> bool {
     let layout = layout_for(area.width, area.height);
@@ -199,6 +203,7 @@ pub fn render_flow(
         frame,
         row(y, step_row - y),
         model,
+        ctx.whole.and_then(FlowSet::followed),
         &time_range(model, ctx),
         palette,
     );

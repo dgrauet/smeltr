@@ -68,7 +68,9 @@ impl FlowSet {
                 .saturating_add(*active_bytes)
                 .saturating_add(*compressed_bytes);
             self.system_in_use = Some(in_use);
-            for r in &mut self.recordings {
+            // An ended recording keeps its final state: its process is
+            // gone, and what the machine does next is not about it.
+            for r in self.recordings.iter_mut().filter(|r| !r.ended) {
                 r.model.set_system_in_use(Some(in_use));
             }
         }

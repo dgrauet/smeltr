@@ -34,6 +34,11 @@ pub struct App {
     pub flow: FlowSet,
     /// Whether the flow view replaces the classic panels (`f`).
     pub show_flow: bool,
+    /// Replay: a model of the whole session, so the lanes show what lies
+    /// ahead of the scrub position.
+    pub flow_whole: Option<FlowSet>,
+    /// Live, paused: what the flow view showed when the pause began.
+    flow_frozen: Option<FlowSet>,
     follow_mode: FollowMode,
     palette: Palette,
     conn: Option<tokio::sync::watch::Receiver<smeltr_daemon::client::ConnState>>,
@@ -60,6 +65,8 @@ impl App {
             scrub: None,
             flow: FlowSet::new(follow_mode, None),
             show_flow: false,
+            flow_whole: None,
+            flow_frozen: None,
             follow_mode,
             palette: Palette::detect(),
             conn: None,
@@ -79,11 +86,21 @@ impl App {
         self.flow.ingest(ev);
     }
 
-    /// An event from the bus; dropped while paused.
+    /// An event from the bus. While paused the classic panels drop it, as
+    /// they always have. The flow model cannot: it pairs events (alloc and
+    /// free, scheduled and completed), and a dropped half would leave it
+    /// wrong for the rest of the run. It keeps up, and the view is frozen
+    /// on a copy instead.
     fn ingest_live(&mut self, ev: &SmeltrEvent) {
         if !self.paused {
-            self.ingest(ev);
+            self.state.ingest(ev);
         }
+        self.flow.ingest(ev);
+    }
+
+    /// The flow models to draw: frozen while a live TUI is paused.
+    pub fn flow_shown(&self) -> &FlowSet {
+        self.flow_frozen.as_ref().unwrap_or(&self.flow)
     }
 
     /// Rebuilds both models from `events`, keeping the machine facts.
@@ -108,6 +125,11 @@ impl App {
         if scrub.at_end() {
             self.rebuild(scrub.events());
         }
+        self.flow_whole = Some(FlowSet::rebuild(
+            self.follow_mode,
+            self.flow.machine().cloned(),
+            scrub.events(),
+        ));
         self.scrub = Some(scrub);
     }
 
@@ -214,7 +236,8 @@ impl App {
                     replay: self.replay_gauge(),
                     conn_banner: conn_banner.as_deref(),
                     flow: self.show_flow.then_some(FlowOverlay {
-                        set: &self.flow,
+                        set: self.flow_shown(),
+                        whole: self.flow_whole.as_ref(),
                         palette: &self.palette,
                     }),
                 };
@@ -264,17 +287,33 @@ impl App {
                 self.apply_seek(|s| s.seek_to_ns(u64::MAX));
             }
             KeyCode::Char('q') | KeyCode::Esc => self.quit_requested = true,
-            KeyCode::Char('/') => self.filtering = Some(String::new()),
+            // The filter prompt lives in the notices panel: leave the flow
+            // view so that what is typed can be seen.
+            KeyCode::Char('/') => {
+                self.filtering = Some(String::new());
+                self.show_flow = false;
+            }
             KeyCode::Tab => self.focus = self.focus.next(),
-            KeyCode::Char(' ') => self.paused = !self.paused,
-            KeyCode::Char('r') => self.rebuild(&[]),
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                let live = self.scrub.is_none();
+                self.flow_frozen = (self.paused && live).then(|| self.flow.clone());
+            }
+            // Clears the classic panels' counters. A model of paired events
+            // cannot restart mid-run: the flow models are left alone.
+            KeyCode::Char('r') => self.state = UiState::default(),
             // The flow view and the models view both take the whole area
             // under the header: asking for one leaves the other.
             KeyCode::Char('f') => {
                 self.show_flow = !self.show_flow;
                 self.show_models &= !self.show_flow;
             }
-            KeyCode::Char('n') if self.show_flow => self.flow.cycle(),
+            KeyCode::Char('n') if self.show_flow => {
+                self.flow.cycle();
+                if let Some(frozen) = self.flow_frozen.as_mut() {
+                    frozen.cycle();
+                }
+            }
             KeyCode::Char('s') => {
                 self.status = Some(match crate::snapshot::write_snapshot(&self.state) {
                     Ok(p) => format!("snapshot \u{2192} {}", p.display()),
@@ -436,23 +475,52 @@ mod tests {
         assert_eq!(scale(&app), Some(32 * GIB));
         app.handle_key(KeyCode::Left, KeyModifiers::NONE); // rewind: rebuilt
         assert_eq!(scale(&app), Some(32 * GIB));
-        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE); // reset: emptied
-        assert!(app.flow.followed().is_none());
-        assert_eq!(app.flow.machine(), Some(&machine(32 * GIB)));
+        // `r` clears the classic panels' counters; a model of paired
+        // events cannot restart mid-run and is left alone.
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(app.state.events_total, 0);
+        assert_eq!(scale(&app), Some(32 * GIB));
     }
 
     #[test]
-    fn a_paused_live_app_feeds_neither_model() {
+    fn pausing_live_freezes_what_is_drawn_but_not_the_flow_model() {
+        // The flow model pairs events (alloc/free, scheduled/completed):
+        // dropping some while paused would leave it wrong for good.
         use flowkit::*;
+        let shown = |app: &App| {
+            app.flow_shown()
+                .followed()
+                .map(|m| m.memory().buffers_bytes)
+        };
         let mut app = App::new("live");
-        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
         app.ingest_live(&alloc(1, 1, 64 * MIB));
-        assert_eq!(app.state.events_total, 0);
-        assert_eq!(app.flow.recordings(), 0);
         app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
-        app.ingest_live(&alloc(2, 1, 64 * MIB));
-        assert_eq!(app.state.events_total, 1);
-        assert_eq!(followed_buffers(&app), Some(64 * MIB));
+        app.ingest_live(&free(2, 1));
+        app.ingest_live(&alloc(3, 2, 32 * MIB));
+        assert_eq!(app.state.events_total, 1, "the classic panels stay frozen");
+        assert_eq!(shown(&app), Some(64 * MIB), "and so does the flow view");
+        assert_eq!(followed_buffers(&app), Some(32 * MIB), "the model kept up");
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(shown(&app), Some(32 * MIB));
+    }
+
+    #[test]
+    fn slash_leaves_the_flow_view_so_the_filter_prompt_is_visible() {
+        let mut app = App::new("live");
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(!app.show_flow);
+        assert_eq!(app.filtering.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_replay_keeps_a_model_of_the_whole_session_for_the_lanes() {
+        let mut app = App::new("live");
+        assert!(app.flow_whole.is_none());
+        app = replay_app_with(buffer_events());
+        let whole = app.flow_whole.as_ref().unwrap().followed().unwrap();
+        assert_eq!(whole.span_ns(), Some((0, 10 * flowkit::SEC)));
+        assert!(app.flow.followed().is_none(), "nothing played yet");
     }
 
     #[test]

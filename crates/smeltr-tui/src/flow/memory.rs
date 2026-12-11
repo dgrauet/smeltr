@@ -52,6 +52,10 @@ pub struct MemoryMap {
     pub small_bytes: u64,
     /// The part of `small_bytes` in buffers classified `LongLived`.
     pub small_long_lived_bytes: u64,
+    /// Buffers the device reports that the model never saw allocated: the
+    /// TUI attached after the run started. Zero for a run seen from its
+    /// start. Not in `buffers_bytes`.
+    pub unseen_bytes: u64,
     /// Every live buffer, tiles and small ones. Measured.
     pub buffers_bytes: u64,
     /// The share of `buffers_bytes` held by long-lived buffers. Estimated.
@@ -64,6 +68,10 @@ pub struct MemoryMap {
     pub other_bytes: Option<u64>,
 }
 
+/// How far above the buffers seen the first device sample must be for the
+/// model to conclude it attached mid-run.
+const ATTACH_TOLERANCE_BYTES: u64 = 64 << 20;
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct MemoryState {
     /// buffer id → (bytes, birth).
@@ -74,6 +82,11 @@ pub(super) struct MemoryState {
     budget_bytes: Option<u64>,
     cache_bytes: Option<u64>,
     system_in_use: Option<u64>,
+    /// The device's latest allocated size.
+    device_bytes: Option<u64>,
+    /// Decided at the first device sample: it reported well more than the
+    /// buffers seen so far, so the run had started before the model did.
+    attached_late: Option<bool>,
 }
 
 impl MemoryState {
@@ -94,6 +107,24 @@ impl MemoryState {
 
     pub(super) fn set_budget(&mut self, bytes: u64) {
         self.budget_bytes = Some(bytes);
+    }
+
+    pub(super) fn device_sample(&mut self, allocated_bytes: u64) {
+        if self.attached_late.is_none() {
+            let seen = self.buffers_bytes.saturating_add(ATTACH_TOLERANCE_BYTES);
+            self.attached_late = Some(allocated_bytes > seen);
+        }
+        self.device_bytes = Some(allocated_bytes);
+    }
+
+    /// What the device holds beyond the buffers seen, for a model attached
+    /// mid-run. A run seen from its start has none: a sample above the
+    /// buffer total there is two clocks disagreeing for an instant.
+    fn unseen_bytes(&self) -> u64 {
+        match (self.attached_late, self.device_bytes) {
+            (Some(true), Some(device)) => device.saturating_sub(self.buffers_bytes),
+            _ => 0,
+        }
     }
 
     pub(super) fn set_cache(&mut self, bytes: u64) {
@@ -165,7 +196,9 @@ impl MemoryState {
         };
 
         let footprint = self.tree_footprint();
-        let mut process_rest = footprint.map(|f| f.saturating_sub(self.buffers_bytes));
+        let unseen_bytes = self.unseen_bytes();
+        let held = self.buffers_bytes.saturating_add(unseen_bytes);
+        let mut process_rest = footprint.map(|f| f.saturating_sub(held));
         let mut other = match (self.system_in_use, footprint) {
             (Some(system), Some(f)) => Some(system.saturating_sub(f)),
             _ => None,
@@ -174,7 +207,7 @@ impl MemoryState {
         // can overshoot the bar. The buffers are the measured core and stay
         // untouched; the rest of the machine gives way first.
         if scale != Scale::Unknown {
-            let mut room = scale_bytes.saturating_sub(self.buffers_bytes);
+            let mut room = scale_bytes.saturating_sub(held);
             if let Some(rest) = process_rest.as_mut() {
                 *rest = (*rest).min(room);
                 room -= *rest;
@@ -192,6 +225,7 @@ impl MemoryState {
             small_count,
             small_bytes,
             small_long_lived_bytes,
+            unseen_bytes,
             buffers_bytes: self.buffers_bytes,
             long_lived_bytes,
             cache_bytes: self.cache_bytes.map(|c| c.min(self.buffers_bytes)),

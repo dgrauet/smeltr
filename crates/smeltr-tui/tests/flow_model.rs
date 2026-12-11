@@ -317,6 +317,50 @@ fn a_recycled_command_buffer_id_does_not_leave_the_gpu_busy_forever() {
 }
 
 #[test]
+fn a_lost_completion_does_not_pin_the_gpu_busy() {
+    // Ring drops and daemon reconnects lose events; a command buffer whose
+    // completion never arrives must not read as running for ever.
+    let mut m = FlowModel::new(None);
+    m.ingest(&committed(SEC, 1));
+    m.ingest(&scheduled(SEC + 1, 1)); // never completed
+    for t in 2..=300u64 {
+        m.ingest(&committed(t * SEC, 100 + t));
+        m.ingest(&scheduled(t * SEC + 1_000, 100 + t));
+        m.ingest(&completed(t * SEC + 1_000_000, 100 + t)); // 1 ms of work
+    }
+    m.ingest(&mark(300 * SEC + 500_000_000, "now"));
+    assert_eq!(m.gpu().in_flight, 0);
+    assert!(m.gpu().busy_permille_5s < 20, "{:?}", m.gpu());
+}
+
+#[test]
+fn a_tui_attached_mid_run_reports_the_buffers_it_never_saw() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&alloc(600 * SEC, 1, GIB));
+    m.ingest(&devmem(601 * SEC, 11 * GIB, 24 * GIB));
+    m.ingest(&footprint(602 * SEC, 100, 12 * GIB));
+    let mem = m.memory();
+    assert_eq!((mem.buffers_bytes, mem.unseen_bytes), (GIB, 10 * GIB));
+    assert_eq!(mem.process_rest_bytes, Some(GIB)); // 12 - (1 + 10)
+                                                   // They follow the device: freed without the model seeing which.
+    m.ingest(&devmem(610 * SEC, 5 * GIB, 24 * GIB));
+    assert_eq!(m.memory().unseen_bytes, 4 * GIB);
+    m.ingest(&devmem(620 * SEC, GIB / 2, 24 * GIB));
+    assert_eq!(m.memory().unseen_bytes, 0);
+}
+
+#[test]
+fn a_run_seen_from_its_start_never_reports_unseen_buffers() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&alloc(SEC, 1, GIB));
+    m.ingest(&devmem(SEC + 1, GIB + 10 * MIB, 24 * GIB));
+    assert_eq!(m.memory().unseen_bytes, 0);
+    // A sample caught between two frees, while gigabytes churn, is skew.
+    m.ingest(&devmem(2 * SEC, 3 * GIB, 24 * GIB));
+    assert_eq!(m.memory().unseen_bytes, 0);
+}
+
+#[test]
 fn step_card_names_the_scope_and_counts_repeated_children() {
     let mut m = FlowModel::new(None);
     assert_eq!(m.step(), StepCard::default());
@@ -635,6 +679,19 @@ fn ambient_system_events_never_create_a_recording() {
     ));
     assert_eq!(set.recordings(), 0);
     assert!(!set.followed_ended());
+}
+
+#[test]
+fn an_ended_recording_keeps_its_final_state_whatever_the_machine_does_next() {
+    let mut set = FlowSet::new(FollowMode::Live, Some(machine(32 * GIB)));
+    set.ingest(&started(1, A, Some(100)));
+    set.ingest(&footprint_in(A, 2, 100, 2 * GIB));
+    set.ingest(&vm(3, 4 * GIB, 4 * GIB, 0));
+    set.ingest(&ended(4, A));
+    let final_state = set.followed().unwrap().memory();
+    assert_eq!(final_state.other_bytes, Some(6 * GIB));
+    set.ingest(&vm(5, GIB, GIB, 0)); // the process is gone, the machine relaxes
+    assert_eq!(set.followed().unwrap().memory(), final_state);
 }
 
 #[test]

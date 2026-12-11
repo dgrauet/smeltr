@@ -95,6 +95,7 @@ fn mem_32g() -> MemoryMap {
         small_count: 0,
         small_bytes: 0,
         small_long_lived_bytes: 0,
+        unseen_bytes: 0,
         buffers_bytes: 12 * GIB,
         long_lived_bytes: 8 * GIB,
         cache_bytes: Some(3 * GIB),
@@ -189,6 +190,39 @@ fn small_buffers_are_drawn_beside_the_tiles_of_their_role() {
     assert!(out.contains("long-lived~ 10.00 GiB"), "{out}");
     assert!(out.contains("working~ 5.00 GiB"), "{out}");
     assert!(out.contains("of which 1200 small 3.00 GiB"), "{out}");
+}
+
+#[test]
+fn buffers_allocated_before_the_tui_attached_are_drawn_and_counted() {
+    // Attached mid-run: one 1 GiB buffer seen, while the device reports
+    // 11 GiB allocated. The 10 GiB never seen are real memory.
+    let p = tc();
+    let mut mem = mem_32g();
+    mem.tiles.truncate(1);
+    mem.tiles[0].bytes = GIB;
+    mem.buffers_bytes = GIB;
+    mem.long_lived_bytes = GIB;
+    mem.unseen_bytes = 10 * GIB;
+    mem.cache_bytes = None;
+    mem.budget_bytes = Some(24 * GIB);
+    let buf = buffer_of(130, 8, |f| render_memory(f, f.area(), &mem, 60 * SEC, &p));
+    let out = dump(&buf);
+    assert!(out.contains("46 % of GPU budget"), "{out}"); // 11 of 24 GiB
+    assert!(out.contains("17.00 GiB / 32.00 GiB"), "{out}"); // 1 + 10 + 2 + 4
+    assert!(out.contains("before attach 10.00 GiB"), "{out}");
+    let y = row_containing_color(&buf, p.free());
+    assert!((count_in_row(&buf, y, p.unseen()) - 128 * 10 / 32).abs() <= 1);
+}
+
+#[test]
+fn without_a_system_sample_the_title_does_not_pass_the_process_off_as_the_machine() {
+    let mut mem = mem_32g();
+    mem.other_bytes = None;
+    let out = dump_of(130, 8, |f| render_memory(f, f.area(), &mem, 0, &tc()));
+    assert!(
+        out.contains("Unified memory — process 14.00 GiB / 32.00 GiB"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -415,17 +449,19 @@ fn replay_set() -> FlowSet {
     )
 }
 
-fn ctx_replay() -> FlowCtx {
+fn ctx_replay() -> FlowCtx<'static> {
     FlowCtx {
         mode_label: "replay",
         replay: Some((60 * SEC, 60 * SEC)),
+        whole: None,
     }
 }
 
-fn ctx_live() -> FlowCtx {
+fn ctx_live() -> FlowCtx<'static> {
     FlowCtx {
         mode_label: "live",
         replay: None,
+        whole: None,
     }
 }
 
@@ -575,6 +611,7 @@ fn replay_cursor_sits_at_the_scrub_position_and_live_cursor_at_now() {
         let ctx = FlowCtx {
             mode_label: "replay",
             replay: Some((pos, 60 * SEC)),
+            whole: None,
         };
         i64::from(cursor_column(
             &flow(120, 30, &set, &UiState::default(), ctx).1,
@@ -612,6 +649,40 @@ fn a_live_recording_younger_than_the_window_is_labelled_with_its_own_age() {
     live.ingest(&mark(500 * SEC, "later"));
     let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
     assert!(dump(&buf).contains("-02:00"), "{}", dump(&buf));
+}
+
+#[test]
+fn in_replay_the_lanes_cover_the_whole_session_not_only_what_was_played() {
+    // The model holds the events up to the scrub position; the timeline
+    // must still show what lies ahead, or it cannot be used to seek.
+    let events = sample_session();
+    let upto = events.partition_point(|e| e.ts_mono_ns <= 15 * SEC);
+    let played = FlowSet::rebuild(FollowMode::Replay, None, &events[..upto]);
+    let whole = replay_set();
+    let late_gpu_ink = |ctx: FlowCtx| {
+        let (_, buf) = flow(80, 20, &played, &UiState::default(), ctx);
+        let text = dump(&buf);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("gpu"))
+            .unwrap()
+            .to_string();
+        row.chars()
+            .skip(60)
+            .filter(|c| "▁▂▃▄▅▆▇█".contains(*c))
+            .count()
+    };
+    let at_15s = |whole| FlowCtx {
+        mode_label: "replay",
+        replay: Some((15 * SEC, 60 * SEC)),
+        whole,
+    };
+    assert_eq!(late_gpu_ink(at_15s(None)), 0);
+    assert!(late_gpu_ink(at_15s(Some(&whole))) > 10);
+    // The boxes and the step card still show the scrub position.
+    let (_, buf) = flow(80, 20, &played, &UiState::default(), at_15s(Some(&whole)));
+    assert!(dump(&buf).contains("▸ denoise"), "{}", dump(&buf));
+    assert!(!dump(&buf).contains("UNet"), "no pass has started at 15 s");
 }
 
 #[test]
@@ -776,6 +847,7 @@ fn flow_view_never_panics_across_sizes() {
     let zero = FlowCtx {
         mode_label: "replay",
         replay: Some((0, 0)),
+        whole: None,
     };
     let _ = flow(120, 30, &empty, &UiState::default(), zero);
     let one = FlowSet::rebuild(FollowMode::Replay, None, &[mark(5, "only")]);
@@ -805,6 +877,7 @@ fn app_frame(w: u16, h: u16, flow: bool, status: Option<&str>) -> String {
         }),
         flow: flow.then_some(FlowOverlay {
             set: &set,
+            whole: None,
             palette: &palette,
         }),
         ..Default::default()

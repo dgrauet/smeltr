@@ -125,7 +125,9 @@ the connection is back.
 ### TUI flow view — what is in memory, what the GPU is doing
 
 Press `f` in either mode to replace the panels with the flow view; `f` again brings
-them back. The flow view and the Models view (`M`) replace each other. It follows one traced process — in live mode the most recently started
+them back. The flow view and the Models view (`M`) replace each other. `/` leaves the flow view,
+since the filter prompt lives in the notices panel. In live mode `Space` freezes what is
+drawn while the flow model keeps up underneath, so resuming shows the present state. It follows one traced process — in live mode the most recently started
 `smeltr record`; when several recordings are kept, `n` follows the next one. When a
 recording ends, its final state stays on screen until another starts.
 
@@ -161,6 +163,11 @@ scopes        load───┤ denoise──────────────
   buffers, but which buffers it holds is not recorded.
 - **`other ?` and a striped tail** mean the session holds no system-wide memory sample
   (a replayed recording never does): that part of the machine is unknown, not free.
+- **`before attach`** appears when the TUI was started after the run: the device reports
+  more memory than the buffers the TUI saw allocated, and the difference is drawn as its
+  own block and counted in the totals.
+- **`process X / RAM` in the title** (instead of a plain figure) means no system-wide
+  sample exists: only the traced process is known.
 - **SSD — files opened** lists model files most recent first. MLX loads lazily, so this
   is what was opened, not how much of it has reached memory. A file from the Hugging
   Face cache shows its hash name for the instant before its real name arrives.
@@ -168,7 +175,8 @@ scopes        load───┤ denoise──────────────
   buffers in flight, and the kernel with the most GPU time.
 - **Lanes** — device memory against the GPU budget (dashed line), GPU occupancy, and
   top-level scopes, over the last two minutes in live mode or the whole session in
-  replay (the `▾` cursor follows the scrub position). `▏` on the ruler is a mark.
+  replay — there the lanes show the whole session, ahead of the `▾` cursor too, while
+  the boxes and the step card show the scrub position. `▏` on the ruler is a mark.
 - **Step card** (last line) — the scope the program is in, the child module it entered
   most recently, and which pass of that child this is (a module call returns before the
   GPU runs what it built, so the pass stays shown after the call returned). No event

@@ -137,6 +137,7 @@ pub(super) fn render_lanes(
     frame: &mut Frame,
     area: Rect,
     model: &FlowModel,
+    whole: Option<&FlowModel>,
     range: &TimeRange,
     palette: &Palette,
 ) {
@@ -144,7 +145,10 @@ pub(super) fn render_lanes(
         return;
     };
     let width = rows.memory.width;
-    let lanes = model.lanes(range.from_ns, range.to_ns, usize::from(width));
+    // In replay the lanes come from the whole session, so the timeline
+    // shows what lies ahead of the cursor.
+    let source = whole.unwrap_or(model);
+    let lanes = source.lanes(range.from_ns, range.to_ns, usize::from(width));
     let budget = model.memory().budget_bytes.filter(|b| *b > 0);
     let cursor = range.column(range.cursor_ns, width);
     let dim = Style::default().fg(palette.dim());
@@ -169,7 +173,9 @@ pub(super) fn render_lanes(
 
     // Memory, scaled to the GPU budget when it is known.
     let mut memory = lanes.memory_bytes;
-    hold_between_samples(&mut memory, usize::from(cursor) + 1);
+    // Nothing is known past the cursor unless the whole session is.
+    let known = if whole.is_some() { width } else { cursor + 1 };
+    hold_between_samples(&mut memory, usize::from(known));
     let peak = memory.iter().copied().max().unwrap_or(0);
     let scale = budget.map_or(peak, |b| b.max(peak));
     put(buf, area.x, rows.memory.y, "memory", Style::default());
@@ -209,7 +215,7 @@ pub(super) fn render_lanes(
         .iter()
         .map(|scope| {
             let first = range.column(scope.start_ns, width);
-            let end = scope.end_ns.unwrap_or_else(|| model.now_ns());
+            let end = scope.end_ns.unwrap_or_else(|| source.now_ns());
             (first, range.column(end, width).max(first))
         })
         .collect();

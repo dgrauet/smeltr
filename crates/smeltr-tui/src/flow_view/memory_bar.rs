@@ -18,6 +18,8 @@ enum Cell {
     Tile(usize, Color),
     /// The small buffers of one role, as one block.
     Small(Role),
+    /// Buffers the device holds that were allocated before the TUI attached.
+    Unseen,
     ProcessRest,
     Other,
     Unknown,
@@ -53,6 +55,7 @@ fn cells(mem: &MemoryMap, width: u16, now_ns: u64, palette: &Palette) -> Vec<Cel
         mem.small_bytes - small_long_lived,
         Cell::Small(Role::Working),
     ));
+    segments.push((mem.unseen_bytes, Cell::Unseen));
     // Against the GPU budget only the buffers count: what is left of the
     // bar is headroom. The process and the machine are not on that scale.
     let tail = if mem.scale == Scale::GpuBudget {
@@ -88,26 +91,29 @@ fn cells(mem: &MemoryMap, width: u16, now_ns: u64, palette: &Palette) -> Vec<Cel
 }
 
 fn title(mem: &MemoryMap) -> String {
+    // Everything the device holds, seen allocated or not.
+    let held = mem.buffers_bytes.saturating_add(mem.unseen_bytes);
     match mem.scale {
         Scale::Unknown => "Unified memory — waiting for samples".to_string(),
         Scale::GpuBudget => format!(
             "GPU budget — {} / {} (machine RAM not recorded)",
-            binary_bytes(mem.buffers_bytes),
+            binary_bytes(held),
             binary_bytes(mem.scale_bytes)
         ),
         Scale::PhysicalRam => {
-            let in_use = mem
-                .buffers_bytes
-                .saturating_add(mem.process_rest_bytes.unwrap_or(0))
-                .saturating_add(mem.other_bytes.unwrap_or(0));
+            let process = held.saturating_add(mem.process_rest_bytes.unwrap_or(0));
+            // Without a system sample only the traced process is known:
+            // say so rather than pass it off as the machine's usage.
+            let in_use = match mem.other_bytes {
+                Some(other) => binary_bytes(process.saturating_add(other)),
+                None => format!("process {}", binary_bytes(process)),
+            };
             let mut title = format!(
-                "Unified memory — {} / {}",
-                binary_bytes(in_use),
+                "Unified memory — {in_use} / {}",
                 binary_bytes(mem.scale_bytes)
             );
             if let Some(budget) = mem.budget_bytes.filter(|b| *b > 0) {
-                let pct = (u128::from(mem.buffers_bytes) * 100 + u128::from(budget) / 2)
-                    / u128::from(budget);
+                let pct = (u128::from(held) * 100 + u128::from(budget) / 2) / u128::from(budget);
                 title.push_str(&format!(" — {pct} % of GPU budget"));
             }
             title
@@ -146,6 +152,13 @@ fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
             ),
             dim,
         ));
+    }
+    if mem.unseen_bytes > 0 {
+        spans.push(chip(palette.unseen()));
+        spans.push(Span::raw(format!(
+            "before attach {}  ",
+            binary_bytes(mem.unseen_bytes)
+        )));
     }
     if mem.scale == Scale::GpuBudget {
         return Line::from(spans);
@@ -237,6 +250,7 @@ pub fn render_memory(
                 _ => (color, " "),
             },
             Cell::Small(role) => (palette.small(role), " "),
+            Cell::Unseen => (palette.unseen(), " "),
             Cell::ProcessRest => (palette.process_rest(), " "),
             Cell::Other => (palette.other(), " "),
             Cell::Unknown => (palette.unknown(), if i % 4 == 2 { "?" } else { " " }),
