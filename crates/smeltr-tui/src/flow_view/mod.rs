@@ -1,8 +1,207 @@
 //! Drawing the flow view with ratatui. Everything shown comes from
 //! `crate::flow`; nothing here computes a figure of its own.
 
+mod lanes;
 mod memory_bar;
 mod palette;
 
+pub use lanes::ordinal;
 pub use memory_bar::{render_files, render_memory};
 pub use palette::{ColorDepth, Palette};
+
+use crate::flow::{FlowModel, FlowSet};
+use crate::render::mmss;
+use crate::state::UiState;
+use lanes::TimeRange;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use smeltr_core::fmt::{binary_bytes, truncate};
+
+/// What the live view shows: the last two minutes.
+const LIVE_WINDOW_NS: u64 = 120_000_000_000;
+/// Rows of the memory box: borders, marker, bar, legend, cache bracket.
+const MEMORY_BOX_ROWS: u16 = 8;
+const GPU_BOX_ROWS: u16 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowLayout {
+    /// The machine map above the lanes.
+    Full,
+    LanesOnly,
+    TooSmall,
+}
+
+pub fn layout_for(width: u16, height: u16) -> FlowLayout {
+    if width >= 100 && height >= 28 {
+        FlowLayout::Full
+    } else if width >= 60 && height >= 12 {
+        FlowLayout::LanesOnly
+    } else {
+        FlowLayout::TooSmall
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlowCtx {
+    pub mode_label: &'static str,
+    /// Replay: `Some((position_ns, duration_ns))` relative to the session
+    /// start. Live: `None`.
+    pub replay: Option<(u64, u64)>,
+}
+
+fn header(set: &FlowSet, ctx: FlowCtx) -> String {
+    let mut header = format!("flow · {}", ctx.mode_label);
+    if let Some(id) = set.followed_id() {
+        let short: String = id.simple().to_string().chars().take(8).collect();
+        header.push_str(&format!(" · {short}"));
+    }
+    if set.followed_ended() {
+        header.push_str(" · ended");
+    }
+    if let (Some(index), true) = (set.followed_index(), set.recordings() > 1) {
+        header.push_str(&format!(" · {}/{} (n: next)", index + 1, set.recordings()));
+    }
+    header
+}
+
+fn time_range(model: &FlowModel, ctx: FlowCtx) -> TimeRange {
+    match ctx.replay {
+        Some((position_ns, duration_ns)) => {
+            let from_ns = model.span_ns().map_or(0, |(first, _)| first);
+            TimeRange {
+                from_ns,
+                to_ns: from_ns.saturating_add(duration_ns.max(1)),
+                cursor_ns: from_ns.saturating_add(position_ns),
+                start_label: mmss(0),
+                cursor_label: mmss(position_ns),
+            }
+        }
+        None => {
+            let now = model.now_ns();
+            TimeRange {
+                from_ns: now.saturating_sub(LIVE_WINDOW_NS),
+                to_ns: now.max(1),
+                cursor_ns: now,
+                start_label: format!("-{}", mmss(LIVE_WINDOW_NS)),
+                cursor_label: "now".to_string(),
+            }
+        }
+    }
+}
+
+/// The kernel with the most GPU time and its share of all of it, in percent.
+fn top_kernel(ui: &UiState) -> Option<(String, u64)> {
+    let total: u128 = ui
+        .top_hot_kernels(usize::MAX)
+        .iter()
+        .map(|(_, gpu_ns, _)| u128::from(*gpu_ns))
+        .sum();
+    let (name, gpu_ns, _) = ui.top_hot_kernels(1).into_iter().next()?;
+    if total == 0 {
+        return None;
+    }
+    let percent = (u128::from(gpu_ns) * 100 + total / 2) / total;
+    Some((name, percent as u64))
+}
+
+fn render_waiting(frame: &mut Frame, area: Rect, set: &FlowSet) {
+    let width = usize::from(area.width);
+    let mut lines = vec![Line::from(truncate(
+        "Waiting for a recording — start one with: smeltr record -- <command>",
+        width,
+    ))];
+    if let (Some(in_use), Some(machine)) = (set.system_in_use(), set.machine()) {
+        lines.push(Line::from(truncate(
+            &format!(
+                "Machine: {} / {} in use",
+                binary_bytes(in_use),
+                binary_bytes(machine.ram_bytes)
+            ),
+            width,
+        )));
+    }
+    let top = area.height.saturating_sub(lines.len() as u16) / 2;
+    let rect = Rect::new(
+        area.x,
+        area.y + top,
+        area.width,
+        area.height.saturating_sub(top),
+    );
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+}
+
+/// Draws the flow view. Returns `false`, drawing nothing, when `area` is
+/// too small for it: the caller then draws the classic panels.
+pub fn render_flow(
+    frame: &mut Frame,
+    area: Rect,
+    set: &FlowSet,
+    ui: &UiState,
+    ctx: FlowCtx,
+    palette: &Palette,
+) -> bool {
+    let layout = layout_for(area.width, area.height);
+    if layout == FlowLayout::TooSmall {
+        return false;
+    }
+    let width = usize::from(area.width);
+    let row = |y: u16, height: u16| Rect::new(area.x, y, area.width, height);
+    frame.render_widget(
+        Paragraph::new(truncate(&header(set, ctx), width))
+            .style(Style::default().fg(palette.dim())),
+        row(area.y, 1),
+    );
+    let body = row(area.y + 1, area.height - 1);
+    let Some(model) = set.followed() else {
+        render_waiting(frame, body, set);
+        return true;
+    };
+
+    let memory = model.memory();
+    let mut y = body.y;
+    if layout == FlowLayout::Full {
+        let files_width = (area.width / 4).max(24);
+        render_files(
+            frame,
+            Rect::new(area.x, y, files_width, MEMORY_BOX_ROWS),
+            model.files(),
+        );
+        render_memory(
+            frame,
+            Rect::new(
+                area.x + files_width,
+                y,
+                area.width - files_width,
+                MEMORY_BOX_ROWS,
+            ),
+            &memory,
+            model.now_ns(),
+            palette,
+        );
+        y += MEMORY_BOX_ROWS;
+        lanes::render_gpu(
+            frame,
+            row(y, GPU_BOX_ROWS),
+            &model.gpu(),
+            top_kernel(ui),
+            palette,
+        );
+        y += GPU_BOX_ROWS;
+    }
+    let step_row = area.y + area.height - 1;
+    lanes::render_lanes(
+        frame,
+        row(y, step_row - y),
+        model,
+        &time_range(model, ctx),
+        palette,
+    );
+    frame.render_widget(
+        Paragraph::new(lanes::step_line(&model.step(), memory.cache_bytes, width)),
+        row(step_row, 1),
+    );
+    true
+}

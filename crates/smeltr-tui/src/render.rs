@@ -71,7 +71,7 @@ pub fn matches_filter(entry: &crate::state::LogEntry, query: &str) -> bool {
 
 /// `mm:ss` under an hour, `h:mm:ss` from one hour up (smeltr sessions
 /// routinely exceed an hour — "90:00" reads as ambiguous).
-fn mmss(ns: u64) -> String {
+pub(crate) fn mmss(ns: u64) -> String {
     let total = ns / 1_000_000_000;
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
     if h > 0 {

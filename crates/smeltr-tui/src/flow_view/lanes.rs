@@ -1,0 +1,286 @@
+//! The timeline under the map: memory, GPU occupancy and scopes over one
+//! time range, plus the GPU box and the step card.
+
+use super::palette::Palette;
+use crate::flow::{FlowModel, GpuNow, StepCard};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use smeltr_core::fmt::{binary_bytes, truncate};
+
+/// Width of the gutter holding the lane names.
+const GUTTER: u16 = 10;
+/// Lower eighths, shortest first.
+const EIGHTHS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+/// What the lanes span and where the cursor is.
+#[derive(Debug, Clone)]
+pub(super) struct TimeRange {
+    pub from_ns: u64,
+    pub to_ns: u64,
+    pub cursor_ns: u64,
+    /// Shown at the left edge of the ruler.
+    pub start_label: String,
+    /// Shown next to the cursor.
+    pub cursor_label: String,
+}
+
+impl TimeRange {
+    /// The column of `ts` among `width` columns, clamped to the range.
+    fn column(&self, ts: u64, width: u16) -> u16 {
+        let span = u128::from(self.to_ns.saturating_sub(self.from_ns)).max(1);
+        let offset = u128::from(ts.clamp(self.from_ns, self.to_ns) - self.from_ns);
+        let last = u128::from(width.saturating_sub(1));
+        (offset * last / span).min(last) as u16
+    }
+}
+
+/// English ordinal: 1st, 2nd, 3rd, 4th, 11th, 21st.
+pub fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
+    let area = buf.area;
+    for (i, ch) in text.chars().enumerate() {
+        let Some(cx) = u16::try_from(i).ok().and_then(|i| x.checked_add(i)) else {
+            return;
+        };
+        if cx >= area.x + area.width || y >= area.y + area.height {
+            return;
+        }
+        let mut utf8 = [0u8; 4];
+        buf[(cx, y)]
+            .set_symbol(ch.encode_utf8(&mut utf8))
+            .set_style(style);
+    }
+}
+
+/// An area chart, one value per column, `scale` at the top of `area`.
+fn draw_area(buf: &mut Buffer, area: Rect, values: &[u64], scale: u64, color: Color) {
+    if scale == 0 || area.height == 0 {
+        return;
+    }
+    let levels = u128::from(area.height) * 8;
+    for (i, value) in values.iter().take(usize::from(area.width)).enumerate() {
+        if *value == 0 {
+            continue;
+        }
+        // Rounded, and never invisible when there is something.
+        let filled = ((u128::from(*value) * levels + u128::from(scale) / 2) / u128::from(scale))
+            .clamp(1, levels) as u16;
+        let (full, part) = (filled / 8, filled % 8);
+        let x = area.x + i as u16;
+        let bottom = area.y + area.height - 1;
+        for row in 0..full {
+            buf[(x, bottom - row)].set_symbol("█").set_fg(color);
+        }
+        if part > 0 && full < area.height {
+            buf[(x, bottom - full)]
+                .set_symbol(EIGHTHS[usize::from(part) - 1])
+                .set_fg(color);
+        }
+    }
+}
+
+/// A level holds until the next sample: columns that fall between two
+/// samples repeat the last one instead of dropping to zero.
+fn hold_between_samples(values: &mut [u64], upto: usize) {
+    let mut last = 0;
+    for value in values.iter_mut().take(upto) {
+        if *value == 0 {
+            *value = last;
+        } else {
+            last = *value;
+        }
+    }
+}
+
+/// How the rows of the lane area are shared out.
+struct Rows {
+    ruler: u16,
+    memory: Rect,
+    gpu: Rect,
+    scopes: u16,
+}
+
+fn rows(area: Rect) -> Option<Rows> {
+    // Ruler, scopes, and at least one row for each chart.
+    if area.height < 4 || area.width <= GUTTER {
+        return None;
+    }
+    let charts = area.height - 2;
+    let gpu_rows = (charts / 3).max(1);
+    let memory_rows = charts - gpu_rows;
+    let plot = |y: u16, height: u16| Rect::new(area.x + GUTTER, y, area.width - GUTTER, height);
+    let memory = plot(area.y + 1, memory_rows);
+    let gpu = plot(memory.y + memory_rows, gpu_rows);
+    Some(Rows {
+        ruler: area.y,
+        memory,
+        gpu,
+        scopes: gpu.y + gpu_rows,
+    })
+}
+
+pub(super) fn render_lanes(
+    frame: &mut Frame,
+    area: Rect,
+    model: &FlowModel,
+    range: &TimeRange,
+    palette: &Palette,
+) {
+    let Some(rows) = rows(area) else {
+        return;
+    };
+    let width = rows.memory.width;
+    let lanes = model.lanes(range.from_ns, range.to_ns, usize::from(width));
+    let budget = model.memory().budget_bytes.filter(|b| *b > 0);
+    let cursor = range.column(range.cursor_ns, width);
+    let dim = Style::default().fg(palette.dim());
+    let buf = frame.buffer_mut();
+
+    // Ruler: marks, where the range starts, and the cursor.
+    put(buf, rows.memory.x, rows.ruler, &range.start_label, dim);
+    for (ts, _) in &lanes.marks {
+        let x = rows.memory.x + range.column(*ts, width);
+        put(buf, x, rows.ruler, "▏", Style::default().fg(palette.mark()));
+    }
+    let label_len = range.cursor_label.chars().count() as u16;
+    if label_len > 0 && cursor > label_len {
+        let x = rows.memory.x + cursor - label_len - 1;
+        put(buf, x, rows.ruler, &range.cursor_label, dim);
+    } else if label_len > 0 && cursor + 2 + label_len <= width {
+        let x = rows.memory.x + cursor + 2;
+        put(buf, x, rows.ruler, &range.cursor_label, dim);
+    }
+    let cursor_style = Style::default().fg(palette.cursor());
+    put(buf, rows.memory.x + cursor, rows.ruler, "▾", cursor_style);
+
+    // Memory, scaled to the GPU budget when it is known.
+    let mut memory = lanes.memory_bytes;
+    hold_between_samples(&mut memory, usize::from(cursor) + 1);
+    let peak = memory.iter().copied().max().unwrap_or(0);
+    let scale = budget.map_or(peak, |b| b.max(peak));
+    put(buf, area.x, rows.memory.y, "memory", Style::default());
+    if rows.memory.height >= 2 && scale > 0 {
+        put(buf, area.x, rows.memory.y + 1, &binary_bytes(scale), dim);
+    }
+    if let (Some(budget), true) = (budget, scale > 0) {
+        // The budget as a line across the lane, under the chart.
+        let levels = u128::from(rows.memory.height) * 8;
+        let level = (u128::from(budget) * levels / u128::from(scale)).min(levels);
+        let row = (level.saturating_sub(1) / 8) as u16;
+        let y = rows.memory.y + rows.memory.height - 1 - row.min(rows.memory.height - 1);
+        let style = Style::default().fg(palette.budget());
+        for x in rows.memory.x..rows.memory.x + width {
+            put(buf, x, y, "┄", style);
+        }
+    }
+    draw_area(buf, rows.memory, &memory, scale, palette.memory_lane());
+
+    // GPU occupancy, 0 to 100 %.
+    put(buf, area.x, rows.gpu.y, "gpu", Style::default());
+    if rows.gpu.height >= 2 {
+        put(buf, area.x, rows.gpu.y + 1, "0–100 %", dim);
+    }
+    let busy: Vec<u64> = lanes
+        .gpu_busy_permille
+        .iter()
+        .map(|p| u64::from(*p))
+        .collect();
+    draw_area(buf, rows.gpu, &busy, 1000, palette.gpu());
+
+    // Scopes: `name ───┤`, an open one running up to now.
+    put(buf, area.x, rows.scopes, "scopes", Style::default());
+    for (i, scope) in lanes.scopes.iter().enumerate() {
+        let first = range.column(scope.start_ns, width);
+        let last = range.column(scope.end_ns.unwrap_or_else(|| model.now_ns()), width);
+        let cells = usize::from(last.saturating_sub(first)) + 1;
+        let closed = scope.end_ns.is_some();
+        let room = cells - usize::from(closed);
+        let name = truncate(&scope.name, room);
+        let mut text = format!("{name}{}", "─".repeat(room - name.chars().count()));
+        if closed {
+            text.push('┤');
+        }
+        let style = Style::default().fg(palette.scope(i));
+        put(buf, rows.memory.x + first, rows.scopes, &text, style);
+    }
+}
+
+/// The GPU right now: a bar for the share of the last 5 s spent working,
+/// what is in flight, and the kernel taking the most GPU time.
+pub(super) fn render_gpu(
+    frame: &mut Frame,
+    area: Rect,
+    gpu: &GpuNow,
+    top_kernel: Option<(String, u64)>,
+    palette: &Palette,
+) {
+    let block = Block::default().borders(Borders::ALL).title("GPU");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let bar = (inner.width / 3).min(40);
+    let filled = (u32::from(gpu.busy_permille_5s) * u32::from(bar) + 500) / 1000;
+    let mut spans = vec![
+        Span::styled(
+            " ".repeat(filled as usize),
+            Style::default().bg(palette.gpu()),
+        ),
+        Span::styled(
+            " ".repeat(usize::from(bar) - filled as usize),
+            Style::default().bg(palette.free()),
+        ),
+        Span::raw(format!(
+            " {} % busy · {} in flight",
+            (u32::from(gpu.busy_permille_5s) + 5) / 10,
+            gpu.in_flight
+        )),
+    ];
+    if let Some((name, percent)) = top_kernel {
+        spans.push(Span::styled(
+            format!(" · {name} {percent} %"),
+            Style::default().fg(palette.dim()),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+}
+
+/// One line: the scope the program is in, its current child and which pass
+/// of it this is, and how much memory MLX could reuse.
+pub(super) fn step_line(step: &StepCard, cache_bytes: Option<u64>, width: usize) -> String {
+    let mut line = match &step.scope {
+        None => "▸ no scope open".to_string(),
+        Some(scope) => {
+            let mut line = format!("▸ {scope}");
+            if let Some(child) = &step.child {
+                line.push_str(&format!(" · {child}"));
+                if let Some(n) = step.child_occurrence {
+                    line.push_str(&format!(" · {} pass", ordinal(n)));
+                }
+            }
+            line
+        }
+    };
+    if let Some(cache) = cache_bytes.filter(|c| *c > 0) {
+        line.push_str(&format!(
+            " · {} reusable in the MLX cache",
+            binary_bytes(cache)
+        ));
+    }
+    truncate(&line, width)
+}

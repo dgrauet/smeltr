@@ -114,6 +114,34 @@ impl Palette {
         self.pick((240, 90, 90), 203)
     }
 
+    /// The GPU lane and the GPU box's bar.
+    pub fn gpu(&self) -> Color {
+        self.pick((120, 200, 130), 114)
+    }
+
+    /// The memory lane.
+    pub fn memory_lane(&self) -> Color {
+        self.pick((90, 165, 215), 74)
+    }
+
+    /// Scope segments alternate between two tints so neighbours read apart.
+    pub fn scope(&self, index: usize) -> Color {
+        if index.is_multiple_of(2) {
+            self.pick((215, 190, 130), 180)
+        } else {
+            self.pick((170, 150, 205), 140)
+        }
+    }
+
+    pub fn mark(&self) -> Color {
+        self.pick((235, 215, 90), 221)
+    }
+
+    /// The time cursor.
+    pub fn cursor(&self) -> Color {
+        self.pick((245, 245, 245), 255)
+    }
+
     fn pick(&self, rgb: (u8, u8, u8), index: u8) -> Color {
         match self.depth {
             ColorDepth::TrueColor => Color::Rgb(rgb.0, rgb.1, rgb.2),

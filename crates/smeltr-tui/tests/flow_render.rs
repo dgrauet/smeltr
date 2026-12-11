@@ -7,8 +7,14 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 use ratatui::{Frame, Terminal};
-use smeltr_tui::flow::{FlowModel, MemoryMap, OpenedFile, Role, Scale, Tile};
-use smeltr_tui::flow_view::{render_files, render_memory, ColorDepth, Palette};
+use smeltr_core::event::Event;
+use smeltr_tui::flow::{FlowModel, FlowSet, FollowMode, MemoryMap, OpenedFile, Role, Scale, Tile};
+use smeltr_tui::flow_view::{
+    layout_for, ordinal, render_files, render_flow, render_memory, ColorDepth, FlowCtx, FlowLayout,
+    Palette,
+};
+use smeltr_tui::state::UiState;
+use uuid::Uuid;
 
 fn buffer_of(w: u16, h: u16, draw: impl FnOnce(&mut Frame)) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -325,4 +331,340 @@ fn files_box_lists_names_and_survives_non_ascii_and_narrow_widths() {
     }
     let empty = dump_of(40, 6, |f| render_files(f, f.area(), &[]));
     assert!(empty.contains("no model file opened yet"), "{empty}");
+}
+
+// ---- the whole view: layout, header, GPU box, lanes, step card ----
+
+/// One recording, 60 s: two model files opened, memory climbing to 12 GiB
+/// of a 24 GiB budget, the GPU busy from 20 s on, a `denoise` scope open
+/// since 10 s whose third `UNet` pass is running.
+fn sample_session() -> Vec<Event> {
+    let mut events = vec![
+        started(0, S, Some(100)),
+        model_load(SEC, "/hub/vae.safetensors", 2 * GIB),
+        model_load(2 * SEC, "/hub/unet.safetensors", 4 * GIB),
+        alloc(3 * SEC, 1, 8 * GIB),
+        alloc(4 * SEC, 2, 2 * GIB),
+        entered(5 * SEC, 50, None, "load"),
+        returned(9 * SEC, 50),
+        entered(10 * SEC, 100, None, "denoise"),
+        mark(12 * SEC, "warm"),
+    ];
+    for t in 0..=60u64 {
+        let allocated = (t.min(30) * 12 * GIB) / 30;
+        events.push(devmem(t * SEC, allocated, 24 * GIB));
+    }
+    for (i, call) in [201u64, 202, 203].iter().enumerate() {
+        let t = (20 + i as u64 * 10) * SEC;
+        events.push(entered(t, *call, Some(100), "UNet"));
+        events.push(committed(t + 1, *call));
+        events.push(scheduled(t + 2, *call));
+        if i < 2 {
+            events.push(completed(t + 9 * SEC, *call));
+            events.push(returned(t + 9 * SEC + 1, *call));
+        }
+    }
+    events.push(alloc(45 * SEC, 3, 2 * GIB));
+    events.push(mlx_poll(50 * SEC, 9 * GIB, 3 * GIB));
+    events.push(footprint(55 * SEC, 100, 14 * GIB));
+    events.push(mark(60 * SEC, "end of sample"));
+    events.sort_by_key(|e| e.ts_mono_ns);
+    events
+}
+
+fn replay_set() -> FlowSet {
+    FlowSet::rebuild(
+        FollowMode::Replay,
+        Some(machine(32 * GIB)),
+        &sample_session(),
+    )
+}
+
+fn ctx_replay() -> FlowCtx {
+    FlowCtx {
+        mode_label: "replay",
+        replay: Some((60 * SEC, 60 * SEC)),
+    }
+}
+
+fn ctx_live() -> FlowCtx {
+    FlowCtx {
+        mode_label: "live",
+        replay: None,
+    }
+}
+
+/// Column of the time cursor on the lanes' ruler.
+fn cursor_column(buffer: &Buffer) -> u16 {
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            if buffer[(x, y)].symbol() == "▾" {
+                return x;
+            }
+        }
+    }
+    panic!("no cursor in:\n{}", dump(buffer));
+}
+
+fn flow(w: u16, h: u16, set: &FlowSet, ui: &UiState, ctx: FlowCtx) -> (bool, Buffer) {
+    let mut drawn = false;
+    let buf = buffer_of(w, h, |f| {
+        drawn = render_flow(f, f.area(), set, ui, ctx, &tc());
+    });
+    if std::env::var_os("SMELTR_SHOW").is_some() {
+        println!("{}", dump(&buf));
+    }
+    (drawn, buf)
+}
+
+#[test]
+fn layout_thresholds() {
+    assert_eq!(layout_for(100, 28), FlowLayout::Full);
+    assert_eq!(layout_for(99, 28), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(100, 27), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(60, 12), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(59, 12), FlowLayout::TooSmall);
+    assert_eq!(layout_for(60, 11), FlowLayout::TooSmall);
+    assert_eq!(layout_for(0, 0), FlowLayout::TooSmall);
+}
+
+#[test]
+fn ordinals() {
+    for (n, s) in [
+        (1, "1st"),
+        (2, "2nd"),
+        (3, "3rd"),
+        (4, "4th"),
+        (11, "11th"),
+        (12, "12th"),
+        (13, "13th"),
+        (21, "21st"),
+        (22, "22nd"),
+        (101, "101st"),
+        (111, "111th"),
+        (112, "112th"),
+    ] {
+        assert_eq!(ordinal(n), s);
+    }
+}
+
+#[test]
+fn full_layout_shows_every_part_for_a_replayed_recording() {
+    let ui = UiState::rebuild(&sample_session());
+    let (drawn, buf) = flow(140, 40, &replay_set(), &ui, ctx_replay());
+    assert!(drawn);
+    let out = dump(&buf);
+    for needle in [
+        "flow · replay · 00000000",
+        "SSD",
+        "unet.safetensors",
+        "Unified memory",
+        "GPU",
+        "% busy",
+        "in flight",
+        "memory",
+        "gpu",
+        "scopes",
+        "load",
+        "denoise",
+        "▸ denoise · UNet · 3rd pass",
+        "3.00 GiB reusable in the MLX cache",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+    }
+    assert!(
+        !out.contains("CPU"),
+        "the CPU box arrives in step 2:\n{out}"
+    );
+}
+
+#[test]
+fn lanes_only_layout_drops_the_boxes() {
+    let (drawn, buf) = flow(80, 20, &replay_set(), &UiState::default(), ctx_replay());
+    assert!(drawn);
+    let out = dump(&buf);
+    assert!(out.contains("scopes") && out.contains("memory") && out.contains("gpu"));
+    assert!(out.contains("▸ denoise"), "{out}");
+    assert!(
+        !out.contains("Unified memory") && !out.contains("SSD"),
+        "{out}"
+    );
+}
+
+#[test]
+fn too_small_draws_nothing_and_returns_false() {
+    let (drawn, buf) = flow(40, 10, &replay_set(), &UiState::default(), ctx_replay());
+    assert!(!drawn);
+    assert!(dump(&buf).trim().is_empty());
+}
+
+#[test]
+fn an_idle_live_tui_says_it_is_waiting() {
+    let mut set = FlowSet::new(FollowMode::Live, Some(machine(32 * GIB)));
+    set.ingest(&vm(1, 4 * GIB, 4 * GIB, 0));
+    let (drawn, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    assert!(drawn);
+    let out = dump(&buf);
+    assert!(out.contains("Waiting for a recording"), "{out}");
+    assert!(out.contains("smeltr record -- <command>"), "{out}");
+    assert!(out.contains("8.00 GiB / 32.00 GiB in use"), "{out}");
+    // Nothing known about the machine: no made-up figure.
+    let bare = FlowSet::new(FollowMode::Live, None);
+    let (_, buf) = flow(120, 30, &bare, &UiState::default(), ctx_live());
+    assert!(dump(&buf).contains("Waiting for a recording"));
+    assert!(!dump(&buf).contains("in use"));
+}
+
+#[test]
+fn header_reports_ended_and_several_recordings() {
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    set.ingest(&started(1, Uuid::from_u128(2), Some(1)));
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(out.contains("flow · live · 00000000"), "{out}");
+    assert!(!out.contains("ended") && !out.contains("n: next"), "{out}");
+    set.ingest(&started(2, Uuid::from_u128(3), Some(2)));
+    set.ingest(&ended(3, Uuid::from_u128(3)));
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(
+        out.contains("· ended") && out.contains("2/2 (n: next)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn replay_cursor_sits_at_the_scrub_position_and_live_cursor_at_now() {
+    let set = replay_set();
+    let at = |pos: u64| {
+        let ctx = FlowCtx {
+            mode_label: "replay",
+            replay: Some((pos, 60 * SEC)),
+        };
+        i64::from(cursor_column(
+            &flow(120, 30, &set, &UiState::default(), ctx).1,
+        ))
+    };
+    let (start, quarter, half, end) = (at(0), at(15 * SEC), at(30 * SEC), at(60 * SEC));
+    assert!(start < quarter && quarter < half && half < end);
+    assert!(((half - start) - (end - half)).abs() <= 1, "linear in time");
+    assert!(
+        end >= 118,
+        "the end of the session is the right edge: {end}"
+    );
+
+    let mut live = FlowSet::new(FollowMode::Live, None);
+    for e in sample_session() {
+        live.ingest(&e);
+    }
+    let (_, buf) = flow(120, 30, &live, &UiState::default(), ctx_live());
+    assert!(dump(&buf).contains("now"), "{}", dump(&buf));
+    assert!(cursor_column(&buf) >= 118);
+}
+
+#[test]
+fn the_memory_lane_rises_with_allocation_and_the_gpu_lane_with_work() {
+    // Lanes-only at 80x20: find each lane's rows by its gutter label, then
+    // compare how much ink the first and second halves carry.
+    let (_, buf) = flow(80, 20, &replay_set(), &UiState::default(), ctx_replay());
+    let text = dump(&buf);
+    let rows: Vec<&str> = text.lines().collect();
+    let lane = |label: &str| {
+        let top = rows
+            .iter()
+            .position(|r| r.trim_start().starts_with(label))
+            .unwrap();
+        let bottom = top
+            + 1
+            + rows[top + 1..]
+                .iter()
+                .position(|r| {
+                    let t = r.trim_start();
+                    t.starts_with("gpu") || t.starts_with("scopes")
+                })
+                .unwrap();
+        let ink = |from: usize, to: usize| {
+            rows[top..bottom]
+                .iter()
+                .flat_map(|r| r.chars().skip(from).take(to - from))
+                .filter(|c| "▁▂▃▄▅▆▇█".contains(*c))
+                .count()
+        };
+        (ink(10, 30), ink(60, 80))
+    };
+    let (early, late) = lane("memory");
+    assert!(late > early, "memory: {early} then {late}\n{text}");
+    let (early, late) = lane("gpu");
+    assert_eq!(early, 0, "the GPU is idle for the first 20 s\n{text}");
+    assert!(late > 0, "{text}");
+}
+
+#[test]
+fn gpu_box_names_the_top_kernel_when_ops_were_recorded() {
+    use smeltr_core::event::{OpSample, Payload, Source};
+    let mut events = sample_session();
+    let op = |name: &str, gpu_ns: u64| OpSample {
+        name: name.into(),
+        symbol: None,
+        gpu_ns,
+        count: 1,
+        apportioned_ns: None,
+    };
+    events.push(ev(
+        59 * SEC,
+        S,
+        Source::MetalHook,
+        Some(100),
+        Payload::MetalCbOps {
+            cb_id: 203,
+            ops: vec![op("conv2d", 750), op("matmul", 250)],
+        },
+    ));
+    events.sort_by_key(|e| e.ts_mono_ns);
+    let ui = UiState::rebuild(&events);
+    let (_, buf) = flow(140, 40, &replay_set(), &ui, ctx_replay());
+    assert!(dump(&buf).contains("conv2d 75 %"), "{}", dump(&buf));
+    // Without op samples the box makes no claim.
+    let (_, buf) = flow(140, 40, &replay_set(), &UiState::default(), ctx_replay());
+    assert!(!dump(&buf).contains("conv2d"));
+}
+
+#[test]
+fn step_card_without_a_scope_says_so() {
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &[alloc(1, 1, 64 * MIB)]);
+    let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
+    assert!(dump(&buf).contains("▸ no scope open"), "{}", dump(&buf));
+}
+
+#[test]
+fn long_and_non_ascii_scope_names_are_cut_not_overflowed() {
+    let name = "étape-de-débruitage-".repeat(20);
+    let events = vec![entered(SEC, 1, None, &name), mark(60 * SEC, "end")];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    for (w, h) in [(60, 12), (100, 28), (140, 40)] {
+        let (drawn, buf) = flow(w, h, &set, &UiState::default(), ctx_replay());
+        assert!(drawn);
+        assert!(dump(&buf).contains('…'), "{}", dump(&buf));
+    }
+}
+
+#[test]
+fn flow_view_never_panics_across_sizes() {
+    let set = replay_set();
+    let ui = UiState::rebuild(&sample_session());
+    for w in [1u16, 20, 59, 60, 61, 99, 100, 101, 250] {
+        for h in [1u16, 11, 12, 13, 27, 28, 29, 90] {
+            let _ = flow(w, h, &set, &ui, ctx_replay());
+            let _ = flow(w, h, &set, &ui, ctx_live());
+        }
+    }
+    // An empty replay and a zero-length session.
+    let empty = FlowSet::new(FollowMode::Replay, None);
+    let zero = FlowCtx {
+        mode_label: "replay",
+        replay: Some((0, 0)),
+    };
+    let _ = flow(120, 30, &empty, &UiState::default(), zero);
+    let one = FlowSet::rebuild(FollowMode::Replay, None, &[mark(5, "only")]);
+    let _ = flow(120, 30, &one, &UiState::default(), zero);
 }

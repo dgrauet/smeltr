@@ -174,6 +174,11 @@ impl FlowSet {
         self.followed = Some(self.recordings[next].id);
     }
 
+    /// The machine the recordings run on, when it is known.
+    pub fn machine(&self) -> Option<&MachineInfo> {
+        self.machine.as_ref()
+    }
+
     /// Memory in use on the whole machine, when a system sample was seen.
     pub fn system_in_use(&self) -> Option<u64> {
         self.system_in_use
