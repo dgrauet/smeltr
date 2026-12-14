@@ -60,7 +60,22 @@ pub struct RenderOverlay<'a> {
     /// Persistent daemon-connection banner (#114); shown until reconnected,
     /// unlike `status` which any key dismisses.
     pub conn_banner: Option<&'a str>,
+    /// The flow view replaces the panels under the header when set.
+    pub flow: Option<FlowOverlay<'a>>,
 }
+
+/// What the flow view is drawn from.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowOverlay<'a> {
+    pub set: &'a crate::flow::FlowSet,
+    /// Replay: a model of the whole session, for the lanes.
+    pub whole: Option<&'a crate::flow::FlowSet>,
+    pub palette: &'a crate::flow_view::Palette,
+}
+
+/// Shown when the flow view was asked for and does not fit under the
+/// 3-row header: 60x12 for the view itself.
+const FLOW_TOO_SMALL: &str = "terminal too small for the flow view (needs 60x15)";
 
 /// Case-insensitive substring match over a notice's kind + summary.
 pub fn matches_filter(entry: &crate::state::LogEntry, query: &str) -> bool {
@@ -71,7 +86,7 @@ pub fn matches_filter(entry: &crate::state::LogEntry, query: &str) -> bool {
 
 /// `mm:ss` under an hour, `h:mm:ss` from one hour up (smeltr sessions
 /// routinely exceed an hour — "90:00" reads as ambiguous).
-fn mmss(ns: u64) -> String {
+pub(crate) fn mmss(ns: u64) -> String {
     let total = ns / 1_000_000_000;
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
     if h > 0 {
@@ -108,6 +123,57 @@ pub fn format_gauge(g: ReplayGauge) -> String {
 pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: RenderOverlay) {
     let area = frame.area();
 
+    // The flow view takes everything under the header, like the models
+    // view. When it does not fit, the classic panels stay and say why.
+    let mut flow_too_small = false;
+    if let Some(flow) = overlay.flow {
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(1)])
+            .split(area);
+        let flow_ctx = crate::flow_view::FlowCtx {
+            mode_label: ctx.mode_label,
+            replay: overlay.replay.map(|g| (g.position_ns, g.duration_ns)),
+            whole: flow.whole,
+        };
+        if crate::flow_view::render_flow(frame, outer[1], flow.set, state, flow_ctx, flow.palette) {
+            render_timeline(
+                frame,
+                outer[0],
+                state,
+                ctx,
+                overlay.status,
+                overlay.replay,
+                overlay.conn_banner,
+            );
+            return;
+        }
+        flow_too_small = true;
+    }
+    render_panels(frame, area, state, ctx, overlay);
+    if flow_too_small && area.width > 2 && area.height > 2 {
+        // On its own line inside the header: the title is cut long before
+        // a status at its end on the narrow terminal that causes this.
+        let line = Rect::new(area.x + 1, area.y + 1, area.width - 2, 1);
+        frame.render_widget(ratatui::widgets::Clear, line);
+        frame.render_widget(
+            Paragraph::new(smeltr_core::fmt::truncate(
+                FLOW_TOO_SMALL,
+                usize::from(line.width),
+            )),
+            line,
+        );
+    }
+}
+
+/// The classic panels: header, four panels, notices.
+fn render_panels(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    ctx: RenderCtx,
+    overlay: RenderOverlay,
+) {
     // Models view takes the entire central area (below the timeline header).
     if ctx.show_models {
         let outer = Layout::default()

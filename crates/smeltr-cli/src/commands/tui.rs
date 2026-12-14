@@ -17,6 +17,8 @@ pub async fn run_live() -> Result<()> {
         }
     });
     let mut app = App::new("live");
+    // The daemon is local: the machine it samples is this one.
+    app.set_machine(smeltr_probes_vm::machine_info());
     app.set_conn_watch(status_rx);
     let r = app.run(rx).await;
     live_task.abort();
@@ -31,6 +33,7 @@ pub async fn run_replay(session_arg: String, speed: f64) -> Result<()> {
     // than Disconnected.
     let (_tx, rx) = mpsc::channel(1);
     let mut app = App::new("replay");
+    app.set_machine(smeltr_tui::replay::load_machine(&dir));
     app.set_scrub(scrub);
     app.run(rx).await.context("tui replay")
 }
