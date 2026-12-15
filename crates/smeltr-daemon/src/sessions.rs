@@ -107,6 +107,15 @@ pub struct ScopedOpts {
     pub gputrace_path: Option<String>,
 }
 
+/// Metadata for a session the daemon is about to open, stamped with the
+/// facts of the recording machine (memory size, chip, core split) so a
+/// viewer can draw the session to scale.
+pub(crate) fn starting_metadata(id: SessionId) -> SessionMetadata {
+    let mut meta = SessionMetadata::now_starting(id);
+    meta.machine = smeltr_probes_vm::machine_info();
+    meta
+}
+
 impl ActiveSession {
     pub fn open_new() -> std::io::Result<Self> {
         Self::open_new_full(None, None)
@@ -123,7 +132,7 @@ impl ActiveSession {
         bus: Option<Bus>,
     ) -> std::io::Result<Self> {
         let id = SessionId::new();
-        let meta = SessionMetadata::now_starting(id);
+        let meta = starting_metadata(id);
         let writer = SessionWriter::create(meta)?;
         let wall_epoch_ns = now_unix_ns();
         let s = Self {
@@ -158,7 +167,7 @@ impl ActiveSession {
             gputrace_path,
         } = opts;
         let id = SessionId::new();
-        let mut meta = SessionMetadata::now_starting(id);
+        let mut meta = starting_metadata(id);
         meta.kind = smeltr_core::session::SessionKind::Scoped { pid, argv };
         meta.scope_token = scope_token.clone();
         meta.gputrace_path = gputrace_path;
@@ -348,6 +357,38 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::env::set_var("SMELTR_HOME", d.path());
         d
+    }
+
+    /// A viewer draws a session's memory to the scale of the machine that
+    /// recorded it, so every session the daemon opens carries those facts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn ambient_and_scoped_sessions_record_machine_facts() {
+        let _home = temp_home();
+        let ambient = ActiveSession::open_new().unwrap();
+        ambient.finalize(Some(0), None, "test").unwrap();
+        let scoped = ActiveSession::open_scoped(
+            ScopedOpts {
+                pid: 1234,
+                argv: vec!["python".into()],
+                scope_token: None,
+                name: None,
+                chunked: false,
+                gputrace_path: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        scoped.finalize(Some(0), None, "test").unwrap();
+        let dirs = list_sessions().unwrap();
+        assert_eq!(dirs.len(), 2);
+        for dir in dirs {
+            let machine = read_metadata(&dir).unwrap().machine;
+            let ram = machine.as_ref().map(|m| m.ram_bytes).unwrap_or(0);
+            assert!(ram > 0, "{}: machine = {machine:?}", dir.display());
+        }
     }
 
     #[test]

@@ -158,7 +158,7 @@ pub fn flush_post_mortem_events(
     reason: &TriggerReason,
 ) -> std::io::Result<FlushSummary> {
     let id = SessionId::new();
-    let meta = SessionMetadata::now_starting(id);
+    let meta = crate::sessions::starting_metadata(id);
     let root = sessions_root();
     std::fs::create_dir_all(&root)?;
     let t = OffsetDateTime::parse(&meta.started_rfc3339, &Rfc3339)
@@ -444,6 +444,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(name.starts_with("post-mortem-daemon-panic-"), "got {name}");
+        #[cfg(target_os = "macos")]
+        {
+            let meta = smeltr_core::reader::read_metadata(&summary.session_dir).unwrap();
+            assert!(
+                meta.machine.is_some_and(|m| m.ram_bytes > 0),
+                "post-mortem sessions record machine facts too"
+            );
+        }
         std::env::remove_var("SMELTR_HOME");
     }
 }

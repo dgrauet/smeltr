@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0](https://github.com/dgrauet/smeltr/compare/v0.31.2...v0.32.0) (2026-12-14)
+
+
+### Features
+
+* **tui:** add the flow view (memory map, GPU occupancy, scopes) ([#332](https://github.com/dgrauet/smeltr/issues/332)) ([c26c38d](https://github.com/dgrauet/smeltr/commit/c26c38d82c12cd483369af38c12d6e9f4fd1b5c5))
+
 ## [0.31.2](https://github.com/dgrauet/smeltr/compare/v0.31.1...v0.31.2) (2026-12-11)
 
 
