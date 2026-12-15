@@ -170,7 +170,11 @@ scopes        load───┤ denoise──────────────
   own block and counted in the totals.
 - **`not recorded`** in the CPU box, or across the disk and cpu lanes, means the session
   was recorded by smeltr 0.32 or earlier, before these were sampled. It is not an idle
-  machine.
+  machine. **`waiting for the first sample`** is the same place during a recording's
+  first seconds: the probes tick every 2 s.
+- **`no traced process`** means the session holds machine samples only — the daemon's
+  ambient session, or a post-mortem. Replaying one shows the machine's memory in use
+  and its cores, nothing else.
 - **With no recording running**, the live view shows the machine at rest — memory in
   use and the cores — and waits for a `smeltr record`.
 - **`process X / RAM` in the title** (instead of a plain figure) means no system-wide
@@ -178,7 +182,9 @@ scopes        load───┤ denoise──────────────
 - **SSD** lists the model files opened, most recent first. MLX loads lazily, so this
   is what was opened, not how much of it has reached memory. The title gives what the
   traced process tree is reading from storage right now (`reading 1.21 GiB/s`, `idle`
-  under 1 MiB/s) and the bottom border what it has read since the recording started.
+  under 1 MiB/s) and the bottom border what it has read since the recording started
+  (since the TUI attached, if it was started mid-run). A child process is counted from
+  its birth, so a load done by the `python` behind `uv run` is not lost.
   **These are physical reads**: a file already in the system's page cache loads without
   touching the disk and shows no flow — reloading a model you used a minute ago reads
   `idle`, and that is what happened. Compare the bottom figure with the file sizes to

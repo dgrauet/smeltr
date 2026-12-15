@@ -71,10 +71,6 @@ type LoadedSession = (
     Vec<smeltr_core::event::Event>,
 );
 
-/// Session directory names, oldest to newest by start time (#270): sorted by
-/// directory name, every `post-mortem-*` listed after every dated session.
-/// Read from disk — the daemon's list came from the same directory, and an
-/// active session has its directory from the moment it opens.
 /// One `ProcFootprint` event as `sessions show` prints it. The cumulative
 /// disk and CPU counters are raw, like the footprint: this listing is for
 /// reading what was recorded, not a summary.
@@ -98,6 +94,10 @@ fn footprint_line(
     line
 }
 
+/// Session directory names, oldest to newest by start time (#270): sorted by
+/// directory name, every `post-mortem-*` listed after every dated session.
+/// Read from disk — the daemon's list came from the same directory, and an
+/// active session has its directory from the moment it opens.
 fn ls_order() -> anyhow::Result<Vec<String>> {
     let mut dirs = smeltr_core::session_resolve::sessions_newest_first()?;
     dirs.reverse();

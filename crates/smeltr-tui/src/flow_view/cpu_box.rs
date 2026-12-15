@@ -41,7 +41,7 @@ fn core_spans(cores: &Cores, palette: &Palette) -> Vec<Span<'static>> {
     ]
 }
 
-pub fn render_cpu(frame: &mut Frame, area: Rect, cpu: &CpuNow, palette: &Palette) {
+pub fn render_cpu(frame: &mut Frame, area: Rect, cpu: &CpuNow, absent: &str, palette: &Palette) {
     let block = Block::default().borders(Borders::ALL).title("CPU");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -63,7 +63,7 @@ pub fn render_cpu(frame: &mut Frame, area: Rect, cpu: &CpuNow, palette: &Palette
     }
     if spans.is_empty() {
         spans.push(Span::styled(
-            "not recorded",
+            absent.to_string(),
             Style::default().fg(palette.dim()),
         ));
     }

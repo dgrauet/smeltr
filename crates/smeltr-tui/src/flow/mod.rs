@@ -77,6 +77,7 @@ pub struct FlowModel {
     scopes: activity::Scopes,
     files: activity::Files,
     host: host::HostActivity,
+    traced: bool,
 }
 
 impl FlowModel {
@@ -93,6 +94,7 @@ impl FlowModel {
             scopes: activity::Scopes::default(),
             files: activity::Files::default(),
             host: host::HostActivity::default(),
+            traced: false,
         }
     }
 
@@ -110,6 +112,11 @@ impl FlowModel {
         // long-lived buffer look young again.
         self.now_ns = self.now_ns.max(ev.ts_mono_ns);
         let ts = ev.ts_mono_ns;
+        self.traced |= ev.pid.is_some()
+            || matches!(
+                ev.source,
+                smeltr_core::event::Source::MetalHook | smeltr_core::event::Source::PythonSidecar
+            );
         self.first_ns = Some(self.first_ns.map_or(ts, |first| first.min(ts)));
         match &ev.payload {
             Payload::MetalBufferAlloc {
@@ -208,6 +215,22 @@ impl FlowModel {
     /// Load of the machine's cores and CPU use of the traced tree.
     pub fn cpu(&self) -> CpuNow {
         self.host.cpu(self.now_ns)
+    }
+
+    /// Whether anything came from a traced process. The daemon's ambient
+    /// session and post-mortems hold machine samples only.
+    pub fn traced(&self) -> bool {
+        self.traced
+    }
+
+    /// True while no disk, CPU or core sample has been seen but the first
+    /// one may simply not have arrived yet: the probes tick every 2 s. Past
+    /// that the session is one recorded before they existed.
+    pub fn host_pending(&self) -> bool {
+        let age = self
+            .now_ns
+            .saturating_sub(self.first_ns.unwrap_or(self.now_ns));
+        !self.host.seen() && age <= FOOTPRINT_STALE_NS
     }
 
     /// Processes whose counters the model currently remembers.

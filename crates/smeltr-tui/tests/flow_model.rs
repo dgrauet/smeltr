@@ -866,7 +866,7 @@ fn the_tree_rate_sums_its_processes() {
     assert_eq!(m.cpu().process_permille, Some(1000));
     // The next tick replaces the figure, it does not add to it.
     m.ingest(&footprint_io(5 * SEC, 100, 100 * MIB, SEC));
-    m.ingest(&footprint_io(5 * SEC + 1_000, 101, 60 * MIB, SEC));
+    m.ingest(&footprint_io(5 * SEC, 101, 60 * MIB, SEC));
     assert_eq!(m.disk().read_bytes_per_s, Some(0));
     assert_eq!(m.disk().read_total_bytes, Some(160 * MIB));
 }
@@ -950,4 +950,110 @@ fn the_machine_s_cores_are_known_without_any_recording() {
     let followed = set.followed().unwrap().cpu().cores.unwrap();
     assert_eq!(followed.busy_permille, vec![500, 500]);
     assert_eq!(set.host_cores().unwrap().busy_permille, vec![0, 0]);
+}
+
+// ---- findings of the step-2 review ----------------------------------------
+
+#[test]
+fn a_fast_probe_period_does_not_multiply_the_rates() {
+    // SMELTR_FOOTPRINT_PERIOD_MS=250: successive samples of one process
+    // must not be added up as if they were several processes of one tick.
+    let mut m = FlowModel::new(None);
+    for i in 0..=40u64 {
+        let t = SEC + i * SEC / 4;
+        m.ingest(&footprint_io(t, 100, i * 25 * MIB, i * SEC / 4));
+        if i > 0 {
+            assert_eq!(m.disk().read_bytes_per_s, Some(100 * MIB), "tick {i}");
+            assert_eq!(m.cpu().process_permille, Some(1000), "tick {i}");
+        }
+    }
+}
+
+#[test]
+fn a_slow_probe_period_does_not_make_the_figures_blink() {
+    // With a 10 s period the latest figure is still the current one 8 s on.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 0, 0));
+    m.ingest(&footprint_io(11 * SEC, 100, 1000 * MIB, 5 * SEC));
+    m.ingest(&mark(19 * SEC, "between two samples"));
+    assert_eq!(m.disk().read_bytes_per_s, Some(100 * MIB));
+    assert_eq!(m.cpu().process_permille, Some(500));
+    m.ingest(&mark(45 * SEC, "three periods on"));
+    assert_eq!(m.disk().read_bytes_per_s, None);
+}
+
+#[test]
+fn what_a_child_read_before_its_first_sample_is_counted() {
+    // `smeltr record -- uv run python …`: python is a child, first sampled
+    // up to one period after it started. A cold load in that window is
+    // measured by its first sample and must not vanish.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 0, 0)); // the launcher
+    m.ingest(&footprint_io(3 * SEC, 100, 0, 0));
+    m.ingest(&footprint_io(5 * SEC, 100, 0, 0));
+    m.ingest(&footprint_io(5 * SEC, 101, 2 * GIB, 3 * SEC)); // born after 3 s
+    assert_eq!(m.disk().read_total_bytes, Some(2 * GIB));
+    assert_eq!(m.disk().read_bytes_per_s, Some(GIB));
+    assert_eq!(m.cpu().process_permille, Some(1500));
+    m.ingest(&footprint_io(7 * SEC, 100, 0, 0));
+    m.ingest(&footprint_io(7 * SEC, 101, 2 * GIB + 100 * MIB, 3 * SEC));
+    assert_eq!(m.disk().read_total_bytes, Some(2 * GIB + 100 * MIB));
+    // Drawn in the period it was read in.
+    let lane = m.lanes(SEC, 9 * SEC, 4).disk_read_bytes.unwrap();
+    assert_eq!(lane, vec![0, 2 * GIB, 100 * MIB, 0]);
+}
+
+#[test]
+fn processes_already_running_when_the_model_starts_are_only_baselines() {
+    // A TUI attached mid-run: what the tree read before is not this tick's.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(600 * SEC, 100, 9 * GIB, 500 * SEC));
+    m.ingest(&footprint_io(600 * SEC + 1_000, 101, 5 * GIB, 400 * SEC));
+    assert_eq!(m.disk().read_total_bytes, Some(0));
+    assert_eq!(m.disk().read_bytes_per_s, None);
+}
+
+#[test]
+fn a_tree_larger_than_the_cap_still_reports_its_activity() {
+    // Dataloader workers, `record -- make -j`: every live process must keep
+    // its baseline, or the whole tree reads as silent.
+    let mut m = FlowModel::new(None);
+    for tick in 0..5u64 {
+        for pid in 0..300u32 {
+            let t = SEC + tick * 2 * SEC + u64::from(pid) * 1_000;
+            m.ingest(&footprint_io(t, 1_000 + pid, tick * 2 * MIB, 0));
+        }
+    }
+    assert_eq!(m.disk().read_total_bytes, Some(300 * 4 * 2 * MIB));
+    assert_eq!(m.disk().read_bytes_per_s, Some(300 * MIB));
+}
+
+#[test]
+fn before_the_first_sample_can_have_arrived_the_data_is_pending_not_missing() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&started(0, S, Some(100)));
+    m.ingest(&mark(SEC, "one second in"));
+    assert!(m.host_pending(), "the probe has not ticked yet");
+    m.ingest(&cores(2 * SEC, &[100, 200], 1));
+    assert!(!m.host_pending());
+    // An older session never gets any: after a few periods it is missing.
+    let mut old = FlowModel::new(None);
+    old.ingest(&started(0, S, Some(100)));
+    old.ingest(&mark(20 * SEC, "later"));
+    assert!(!old.host_pending());
+}
+
+#[test]
+fn a_session_with_no_traced_process_is_told_apart() {
+    // The ambient session and post-mortems: machine samples only.
+    let mut ambient = FlowModel::new(None);
+    ambient.ingest(&cores_in(S, None, SEC, &[100, 200], 1));
+    ambient.ingest(&vm(2 * SEC, GIB, GIB, 0));
+    assert!(!ambient.traced());
+    let mut recording = FlowModel::new(None);
+    recording.ingest(&footprint(SEC, 100, GIB));
+    assert!(recording.traced());
+    let mut hooked = FlowModel::new(None);
+    hooked.ingest(&alloc(SEC, 1, MIB));
+    assert!(hooked.traced());
 }

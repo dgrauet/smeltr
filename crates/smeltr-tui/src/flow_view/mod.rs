@@ -106,6 +106,18 @@ fn time_range(model: &FlowModel, ctx: FlowCtx<'_>) -> TimeRange {
     }
 }
 
+/// Why a recording shows no disk or CPU figure, in the words drawn in
+/// their place.
+pub(crate) fn absent_reason(model: &FlowModel) -> &'static str {
+    if !model.traced() {
+        "no traced process"
+    } else if model.host_pending() {
+        "waiting for the first sample"
+    } else {
+        "not recorded"
+    }
+}
+
 /// The kernel with the most GPU time and its share of all of it, in percent.
 fn top_kernel(ui: &UiState) -> Option<(String, u64)> {
     let total: u128 = ui
@@ -144,6 +156,7 @@ fn render_waiting(frame: &mut Frame, area: Rect, set: &FlowSet, full: bool, pale
             frame,
             Rect::new(area.x, y, area.width, GPU_BOX_ROWS),
             &cpu,
+            "waiting for the first sample",
             palette,
         );
         let below = y + GPU_BOX_ROWS;
@@ -202,9 +215,33 @@ pub fn render_flow(
         return true;
     };
 
-    let memory = model.memory();
+    let mut memory = model.memory();
     let mut y = body.y;
-    if layout == FlowLayout::Full {
+    // The ambient session and post-mortems hold machine samples only: show
+    // the machine, not a traced process of 0 B.
+    let machine_only = !model.traced();
+    if let (true, Some((in_use, machine))) = (machine_only, set.system_in_use().zip(set.machine()))
+    {
+        memory = MemoryMap::machine_at_rest(machine.ram_bytes, in_use);
+    }
+    if layout == FlowLayout::Full && machine_only {
+        render_memory(
+            frame,
+            row(y, MEMORY_BOX_ROWS),
+            &memory,
+            model.now_ns(),
+            palette,
+        );
+        y += MEMORY_BOX_ROWS;
+        render_cpu(
+            frame,
+            row(y, GPU_BOX_ROWS),
+            &model.cpu(),
+            absent_reason(model),
+            palette,
+        );
+        y += GPU_BOX_ROWS;
+    } else if layout == FlowLayout::Full {
         let files_width = (area.width / 4).max(24);
         render_files(
             frame,
@@ -230,6 +267,7 @@ pub fn render_flow(
             frame,
             Rect::new(area.x, y, cpu_width, GPU_BOX_ROWS),
             &model.cpu(),
+            absent_reason(model),
             palette,
         );
         lanes::render_gpu(
@@ -250,9 +288,14 @@ pub fn render_flow(
         &time_range(model, ctx),
         palette,
     );
-    frame.render_widget(
-        Paragraph::new(lanes::step_line(&model.step(), memory.cache_bytes, width)),
-        row(step_row, 1),
-    );
+    let step = if machine_only {
+        truncate(
+            "▸ no traced process — this session holds machine samples only",
+            width,
+        )
+    } else {
+        lanes::step_line(&model.step(), memory.cache_bytes, width)
+    };
+    frame.render_widget(Paragraph::new(step), row(step_row, 1));
     true
 }

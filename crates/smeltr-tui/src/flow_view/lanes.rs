@@ -145,13 +145,13 @@ fn rows(area: Rect) -> Option<Rows> {
 
 /// A lane the session has no data for: said in words, so that an empty
 /// chart is not read as a quiet disk or an idle machine.
-fn not_recorded(buf: &mut Buffer, plot: Rect, palette: &Palette) {
+fn not_recorded(buf: &mut Buffer, plot: Rect, why: &str, palette: &Palette) {
     let dim = Style::default().fg(palette.dim());
     let y = plot.y;
-    let label = " not recorded ";
+    let label = format!(" {why} ");
     put(buf, plot.x, y, &"·".repeat(usize::from(plot.width)), dim);
     if usize::from(plot.width) > label.len() {
-        put(buf, plot.x + 1, y, label, dim);
+        put(buf, plot.x + 1, y, &label, dim);
     }
 }
 
@@ -170,6 +170,7 @@ pub(super) fn render_lanes(
     // In replay the lanes come from the whole session, so the timeline
     // shows what lies ahead of the cursor.
     let source = whole.unwrap_or(model);
+    let absent = super::absent_reason(source);
     let lanes = source.lanes(range.from_ns, range.to_ns, usize::from(width));
     let budget = model.memory().budget_bytes.filter(|b| *b > 0);
     let cursor = range.column(range.cursor_ns, width);
@@ -239,7 +240,7 @@ pub(super) fn render_lanes(
             let peak = read.iter().copied().max().unwrap_or(0);
             draw_area(buf, rows.disk, &read, peak, palette.disk());
         }
-        None => not_recorded(buf, rows.disk, palette),
+        None => not_recorded(buf, rows.disk, absent, palette),
     }
 
     // GPU occupancy, 0 to 100 %.
@@ -261,7 +262,7 @@ pub(super) fn render_lanes(
             let load: Vec<u64> = load.iter().map(|p| u64::from(*p)).collect();
             draw_area(buf, rows.cpu, &load, 1000, palette.cpu());
         }
-        None => not_recorded(buf, rows.cpu, palette),
+        None => not_recorded(buf, rows.cpu, absent, palette),
     }
 
     // Scopes: `name ───┤`, an open one running up to now. A scope too

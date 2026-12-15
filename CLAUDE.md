@@ -94,9 +94,13 @@ Project: Metal/MLX observability tool for macOS Apple Silicon.
   recording is shown; the ambient session is never one. The model pairs events (alloc/free,
   scheduled/completed), so a live pause must keep feeding it and freeze only what is drawn;
   a lost completion ages out after 60 s. Disk and CPU figures are rates derived from
-  cumulative per-process counters (`ProcFootprint.disk_read_bytes`, `cpu_time_ns`): a
-  first sample is a baseline, a counter going backwards is a reused pid, and a session
-  without them is drawn as "not recorded", never as zero. Disk reads are physical — a
+  cumulative per-process counters (`ProcFootprint.disk_read_bytes`, `cpu_time_ns`): the
+  processes of the first tick the model sees are baselines, one that appears later was
+  born since the previous tick (its counters are all its own — `uv run`'s python), a
+  counter going backwards is a reused pid, and a session without them is drawn as
+  "not recorded", never as zero. The "now" figures sum per-process rates, each over its
+  own interval; a tick ends when a process comes round again, so any probe period works.
+  A session with no traced process (ambient, post-mortem) is drawn as the machine. Disk reads are physical — a
   page-cached load shows none. The flow view is the TUI's default; `f` shows the panels. Figures inferred rather than
   measured (buffer roles) carry a `~`; memory nothing recorded tells us about is drawn
   as unknown, never as free.

@@ -938,7 +938,9 @@ fn the_cpu_box_groups_performance_and_efficiency_cores() {
         }),
         process_permille: Some(1500),
     };
-    let out = dump_of(60, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    let out = dump_of(60, 3, |f| {
+        render_cpu(f, f.area(), &cpu, "not recorded", &tc())
+    });
     assert!(out.contains("CPU"), "{out}");
     // Performance cores are shown first: they are where inference runs.
     assert!(out.contains("P ▄▁  E ▁█"), "{out}");
@@ -954,7 +956,9 @@ fn the_cpu_box_without_performance_levels_is_one_group() {
         }),
         process_permille: None,
     };
-    let out = dump_of(60, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    let out = dump_of(60, 3, |f| {
+        render_cpu(f, f.area(), &cpu, "not recorded", &tc())
+    });
     assert!(out.contains("█▁▄"), "{out}");
     assert!(!out.contains("P ") && !out.contains("E ") && !out.contains("process"));
 }
@@ -965,10 +969,14 @@ fn the_cpu_box_of_an_older_session_says_not_recorded() {
         cores: None,
         process_permille: None,
     };
-    let out = dump_of(60, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    let out = dump_of(60, 3, |f| {
+        render_cpu(f, f.area(), &cpu, "not recorded", &tc())
+    });
     assert!(out.contains("not recorded"), "{out}");
     for w in [0u16, 1, 2, 5, 12] {
-        let _ = dump_of(w, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+        let _ = dump_of(w, 3, |f| {
+            render_cpu(f, f.area(), &cpu, "not recorded", &tc())
+        });
     }
 }
 
@@ -1091,6 +1099,56 @@ fn with_no_recording_the_machine_at_rest_is_drawn() {
         !out.contains("process") && !out.contains("long-lived"),
         "{out}"
     );
+}
+
+#[test]
+fn replaying_a_session_with_no_traced_process_shows_the_machine() {
+    // `smeltr sessions open <ambient>` now lands on the flow view: it must
+    // not show a traced process of 0 B and call the machine unknown.
+    let mut events = vec![started(0, S, None)];
+    for t in (0..=20u64).step_by(2) {
+        events.push(vm(t * SEC + 1, 5 * GIB, 4 * GIB, 0));
+        events.push(cores_in(S, None, t * SEC + 2, &[100, 100, 900, 300], 2));
+    }
+    let set = FlowSet::rebuild(FollowMode::Replay, Some(machine(32 * GIB)), &events);
+    let ctx = FlowCtx {
+        mode_label: "replay",
+        replay: Some((20 * SEC, 20 * SEC)),
+        whole: None,
+    };
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx);
+    let out = dump(&buf);
+    assert!(
+        out.contains("Unified memory — 9.00 GiB / 32.00 GiB"),
+        "{out}"
+    );
+    assert!(out.contains("in use 9.00 GiB"), "{out}");
+    assert!(out.contains("P ▇▂  E ▁▁"), "{out}");
+    assert!(out.contains("no traced process"), "{out}");
+    for wrong in [
+        "process 0 B",
+        "other ?",
+        "not recorded",
+        "long-lived",
+        "SSD",
+    ] {
+        assert!(!out.contains(wrong), "{wrong} in:\n{out}");
+    }
+}
+
+#[test]
+fn a_recording_in_its_first_seconds_says_it_is_waiting_for_samples() {
+    // Every recording starts with two seconds before the first sample:
+    // "not recorded" there would be false on every single run.
+    let set = FlowSet::rebuild(
+        FollowMode::Live,
+        None,
+        &[started(0, S, Some(100)), alloc(SEC, 1, 64 * MIB)],
+    );
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(out.contains("waiting for the first sample"), "{out}");
+    assert!(!out.contains("not recorded"), "{out}");
 }
 
 #[test]
