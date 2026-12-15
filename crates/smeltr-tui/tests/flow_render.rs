@@ -1007,6 +1007,37 @@ fn disk_and_cpu_lanes_show_when_the_work_happened() {
 }
 
 #[test]
+fn background_reads_under_the_floor_leave_the_disk_lane_empty() {
+    // Seen on a real run: bytecode caches and logs read tens of KiB/s all
+    // along, and the lane showed the disk as busy during pure GPU work.
+    let mut events = vec![started(0, S, Some(100)), footprint_io(7, 100, 0, 0)];
+    let mut read = 0;
+    for t in (2..=60u64).step_by(2) {
+        // 64 KiB/s throughout, plus a 400 MiB/s load between 20 s and 30 s.
+        read += 128 * 1024 + if (22..=30).contains(&t) { 800 * MIB } else { 0 };
+        events.push(footprint_io(t * SEC + 7, 100, read, 0));
+    }
+    events.push(mark(60 * SEC, "end"));
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(110, 30, &set, &UiState::default(), ctx_replay());
+    // The lane is two rows high here; the faintest glyphs sit on the lower.
+    let text = dump(&buf);
+    let top = text.lines().position(|l| l.starts_with("disk")).unwrap();
+    let disk: Vec<usize> = text
+        .lines()
+        .skip(top)
+        .take(2)
+        .flat_map(ink)
+        .collect();
+    assert!(!disk.is_empty(), "{text}");
+    // 100 plot columns for 60 s: the load spans columns 33..=50.
+    assert!(
+        disk.iter().all(|c| (10 + 32..=10 + 51).contains(c)),
+        "{disk:?}"
+    );
+}
+
+#[test]
 fn lanes_of_a_session_without_the_data_say_not_recorded() {
     // Sessions recorded by 0.32 and earlier: an empty lane would read as
     // "the disk was idle", which nobody measured.

@@ -222,3 +222,59 @@ fn the_flow_model_holds_on_a_recorded_session() {
     println!("final step        {:?}", a.step());
     println!("final gpu         {:?}", a.gpu());
 }
+
+/// Disk and CPU of a session recorded by 0.33 or later, printed tick by
+/// tick. With `SMELTR_FLOW_EXPECT_READ_BYTES`, the total read must be within
+/// 5 % of it (a cold load of a file of that size).
+///
+/// `SMELTR_FLOW_SESSION_DIR=<dir> cargo test -p smeltr-tui --test
+/// flow_real_session disk_and_cpu -- --ignored --nocapture`
+#[test]
+#[ignore = "needs SMELTR_FLOW_SESSION_DIR"]
+fn disk_and_cpu_of_a_recorded_session() {
+    let dir = PathBuf::from(
+        std::env::var("SMELTR_FLOW_SESSION_DIR").expect("set SMELTR_FLOW_SESSION_DIR"),
+    );
+    let events = read_events(&dir).unwrap();
+    let machine = read_metadata(&dir).ok().and_then(|m| m.machine);
+    let mut set = FlowSet::new(FollowMode::Replay, machine);
+    let mut core_samples = 0;
+    for ev in &events {
+        set.ingest(ev);
+        let model = set.followed().unwrap();
+        match &ev.payload {
+            Payload::CpuCoreSample { .. } => core_samples += 1,
+            Payload::ProcFootprint { name, .. } => {
+                let (disk, cpu) = (model.disk(), model.cpu());
+                println!(
+                    "{:>7.2} s  {name:<10} read {:>12}/s  total {:>10}  process {:>5} permille",
+                    ev.ts_mono_ns as f64 / 1e9,
+                    disk.read_bytes_per_s.map_or("-".into(), binary_bytes),
+                    disk.read_total_bytes.map_or("-".into(), binary_bytes),
+                    cpu.process_permille.map_or("-".into(), |p| p.to_string()),
+                );
+            }
+            _ => {}
+        }
+    }
+    let model = set.followed().unwrap();
+    let (first, last) = model.span_ns().unwrap();
+    let lanes = model.lanes(first, last + 1, 60);
+    let read = lanes
+        .disk_read_bytes
+        .expect("the session has disk counters");
+    let total = model.disk().read_total_bytes.unwrap();
+    println!("core samples      {core_samples}");
+    println!("disk lane         {read:?}");
+    println!("cpu lane          {:?}", lanes.cpu_busy_permille.unwrap());
+    // The lane and the total are the same bytes, spread differently.
+    assert!(read.iter().sum::<u64>().abs_diff(total) <= 60);
+    assert!(core_samples >= 2);
+    if let Ok(expected) = std::env::var("SMELTR_FLOW_EXPECT_READ_BYTES") {
+        let expected: u64 = expected.parse().unwrap();
+        assert!(
+            total.abs_diff(expected) <= expected / 20,
+            "read {total} bytes, expected about {expected}"
+        );
+    }
+}

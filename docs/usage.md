@@ -182,7 +182,9 @@ scopes        load───┤ denoise──────────────
   **These are physical reads**: a file already in the system's page cache loads without
   touching the disk and shows no flow — reloading a model you used a minute ago reads
   `idle`, and that is what happened. Compare the bottom figure with the file sizes to
-  tell a cold load from a cached one. A file from the Hugging
+  tell a cold load from a cached one. The rate is an average over one probe period (2 s by
+  default): a 0.4 s burst at 5 GiB/s reads as about 1 GiB/s, and the disk lane spreads
+  it over that period. A file from the Hugging
   Face cache shows its hash name for the instant before its real name arrives.
 - **CPU** — one glyph per logical core, performance cores (`P`) first, efficiency
   cores (`E`) after, each showing that core's load over the last sample; then the CPU the

@@ -27,6 +27,10 @@ const LIVE_WINDOW_NS: u64 = 120_000_000_000;
 /// Rows of the memory box: borders, marker, bar, legend, cache bracket.
 const MEMORY_BOX_ROWS: u16 = 8;
 const GPU_BOX_ROWS: u16 = 3;
+/// Below this the traced tree is not loading anything: log lines and
+/// bytecode caches read a few kilobytes now and then. Under it the SSD box
+/// reads "idle" and the disk lane stays empty.
+pub(crate) const DISK_FLOOR_BYTES_PER_S: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowLayout {

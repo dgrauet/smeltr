@@ -221,8 +221,23 @@ pub(super) fn render_lanes(
     put(buf, area.x, rows.disk.y, "disk", Style::default());
     match &lanes.disk_read_bytes {
         Some(read) => {
+            // A column under the floor rate is background noise, and the
+            // chart never draws "something" as nothing: leave it out.
+            let column_ns =
+                u128::from(range.to_ns.saturating_sub(range.from_ns)) / u128::from(width.max(1));
+            let floor = u128::from(super::DISK_FLOOR_BYTES_PER_S) * column_ns / 1_000_000_000;
+            let read: Vec<u64> = read
+                .iter()
+                .map(|bytes| {
+                    if u128::from(*bytes) < floor {
+                        0
+                    } else {
+                        *bytes
+                    }
+                })
+                .collect();
             let peak = read.iter().copied().max().unwrap_or(0);
-            draw_area(buf, rows.disk, read, peak, palette.disk());
+            draw_area(buf, rows.disk, &read, peak, palette.disk());
         }
         None => not_recorded(buf, rows.disk, palette),
     }

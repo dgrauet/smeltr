@@ -300,9 +300,7 @@ pub fn render_memory(
 
 /// The model files the program opened, most recent first. MLX loads lazily,
 /// so this is what was opened, not what has arrived in memory.
-/// Below this the traced tree is not loading anything: log lines and
-/// bytecode caches read a few kilobytes now and then.
-const DISK_FLOOR_BYTES_PER_S: u64 = 1 << 20;
+use super::DISK_FLOOR_BYTES_PER_S;
 
 pub fn render_files(frame: &mut Frame, area: Rect, files: &[OpenedFile], disk: &DiskNow) {
     // The rate is measured (physical reads of the traced tree); without the
