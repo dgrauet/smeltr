@@ -28,6 +28,7 @@ pub fn compute_footprint_summary(events: &[Event]) -> Vec<ProcFootprintSummary> 
             phys_footprint_bytes,
             lifetime_max_phys_footprint_bytes,
             is_traced_root,
+            ..
         } = &e.payload
         else {
             continue;
@@ -74,6 +75,9 @@ mod tests {
                 phys_footprint_bytes: bytes,
                 lifetime_max_phys_footprint_bytes: bytes + 1,
                 is_traced_root: root,
+                disk_read_bytes: None,
+                disk_written_bytes: None,
+                cpu_time_ns: None,
             },
         }
     }

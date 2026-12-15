@@ -126,6 +126,26 @@ pub enum Payload {
         lifetime_max_phys_footprint_bytes: u64,
         /// True for the process `smeltr record` launched directly.
         is_traced_root: bool,
+        /// Bytes this process physically read from storage since it
+        /// started (`ri_diskio_bytesread`). A file already in the page
+        /// cache costs none. Absent in sessions recorded before 0.33.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_read_bytes: Option<u64>,
+        /// Bytes physically written since the process started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_written_bytes: Option<u64>,
+        /// User plus system CPU time since the process started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_time_ns: Option<u64>,
+    },
+    /// Load of every logical core over one sampling period.
+    CpuCoreSample {
+        /// Share of the period each core was not idle, in thousandths, in
+        /// the kernel's core order.
+        busy_permille: Vec<u16>,
+        /// How many of the leading entries are efficiency cores (they come
+        /// first on Apple Silicon). Zero where cores are all alike.
+        efficiency_cores: u8,
     },
     ThermalState {
         level: u32,
@@ -785,6 +805,61 @@ mod tests {
                 phys_footprint_bytes: 21_474_836_480,
                 lifetime_max_phys_footprint_bytes: 23_000_000_000,
                 is_traced_root: true,
+                disk_read_bytes: None,
+                disk_written_bytes: None,
+                cpu_time_ns: None,
+            },
+            Source::Proc,
+        );
+    }
+
+    #[test]
+    fn proc_footprint_counters_round_trip() {
+        round_trip(
+            Payload::ProcFootprint {
+                pid: 4242,
+                name: "python".into(),
+                phys_footprint_bytes: 1,
+                lifetime_max_phys_footprint_bytes: 2,
+                is_traced_root: true,
+                disk_read_bytes: Some(1_686_000_000),
+                disk_written_bytes: Some(4096),
+                cpu_time_ns: Some(12_000_000_000),
+            },
+            Source::Proc,
+        );
+    }
+
+    #[test]
+    fn proc_footprint_without_counters_keeps_the_shape_older_sessions_have() {
+        let old_shape = Payload::ProcFootprint {
+            pid: 1,
+            name: "python".into(),
+            phys_footprint_bytes: 1,
+            lifetime_max_phys_footprint_bytes: 2,
+            is_traced_root: false,
+            disk_read_bytes: None,
+            disk_written_bytes: None,
+            cpu_time_ns: None,
+        };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&old_shape, &mut buf).unwrap();
+        for absent in ["disk_read_bytes", "disk_written_bytes", "cpu_time_ns"] {
+            assert!(
+                !buf.windows(absent.len()).any(|w| w == absent.as_bytes()),
+                "{absent} must not be written when unknown"
+            );
+        }
+        let decoded: Payload = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(decoded, old_shape);
+    }
+
+    #[test]
+    fn cbor_round_trip_cpu_core_sample() {
+        round_trip(
+            Payload::CpuCoreSample {
+                busy_permille: vec![870, 880, 40, 1000],
+                efficiency_cores: 2,
             },
             Source::Proc,
         );

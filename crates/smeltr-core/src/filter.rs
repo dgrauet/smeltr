@@ -94,6 +94,7 @@ pub fn payload_kind(e: &Event) -> &'static str {
         Payload::MetalTextureAlloc { .. } => "MetalTextureAlloc",
         Payload::MetalTextureFree { .. } => "MetalTextureFree",
         Payload::ProcFootprint { .. } => "ProcFootprint",
+        Payload::CpuCoreSample { .. } => "CpuCoreSample",
         Payload::MetalHookDropped { .. } => "MetalHookDropped",
         Payload::MetalHookSkipped { .. } => "MetalHookSkipped",
         Payload::MlxEvalEntered { .. } => "MlxEvalEntered",

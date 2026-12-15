@@ -45,6 +45,9 @@ pub fn sample_tree(root_pid: u32) -> Vec<Payload> {
                 phys_footprint_bytes: f.phys_bytes,
                 lifetime_max_phys_footprint_bytes: f.lifetime_max_bytes,
                 is_traced_root: node.pid == root_pid,
+                disk_read_bytes: None,
+                disk_written_bytes: None,
+                cpu_time_ns: None,
             })
         })
         .collect()

@@ -110,6 +110,9 @@ pub fn footprint_in(session: Uuid, ts: u64, pid: u32, bytes: u64) -> Event {
             phys_footprint_bytes: bytes,
             lifetime_max_phys_footprint_bytes: bytes,
             is_traced_root: pid == 100,
+            disk_read_bytes: None,
+            disk_written_bytes: None,
+            cpu_time_ns: None,
         },
     )
 }
