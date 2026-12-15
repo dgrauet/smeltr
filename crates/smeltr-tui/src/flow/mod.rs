@@ -11,11 +11,13 @@
 
 mod activity;
 mod follow;
+mod host;
 mod memory;
 mod series;
 
 pub use activity::{GpuNow, OpenedFile, ScopeSegment, StepCard};
 pub use follow::{FlowSet, FollowMode};
+pub use host::{Cores, CpuNow, DiskNow, TRACKED_PIDS_CAP};
 pub use series::{Merge, Series};
 
 pub use memory::{MemoryMap, Role, Scale, Tile};
@@ -55,6 +57,12 @@ pub struct Lanes {
     /// Top-level scopes intersecting the range, by start time.
     pub scopes: Vec<ScopeSegment>,
     pub marks: Vec<(u64, String)>,
+    /// Bytes the traced tree physically read during each column. `None`
+    /// when the session carries no disk counter: not recorded, not zero.
+    pub disk_read_bytes: Option<Vec<u64>>,
+    /// Mean load of the machine's cores over each column, 0..=1000. `None`
+    /// when the session carries no core sample.
+    pub cpu_busy_permille: Option<Vec<u16>>,
 }
 
 /// The state of one recording, as the flow view draws it.
@@ -68,6 +76,7 @@ pub struct FlowModel {
     gpu: activity::GpuActivity,
     scopes: activity::Scopes,
     files: activity::Files,
+    host: host::HostActivity,
 }
 
 impl FlowModel {
@@ -83,6 +92,7 @@ impl FlowModel {
             gpu: activity::GpuActivity::default(),
             scopes: activity::Scopes::default(),
             files: activity::Files::default(),
+            host: host::HostActivity::default(),
         }
     }
 
@@ -144,8 +154,18 @@ impl FlowModel {
             Payload::ProcFootprint {
                 pid,
                 phys_footprint_bytes,
+                disk_read_bytes,
+                cpu_time_ns,
                 ..
-            } => self.memory.footprint(*pid, *phys_footprint_bytes, ts),
+            } => {
+                self.memory.footprint(*pid, *phys_footprint_bytes, ts);
+                self.host
+                    .footprint(*pid, ts, *disk_read_bytes, *cpu_time_ns);
+            }
+            Payload::CpuCoreSample {
+                busy_permille,
+                efficiency_cores,
+            } => self.host.core_sample(ts, busy_permille, *efficiency_cores),
             _ => {}
         }
     }
@@ -167,6 +187,8 @@ impl FlowModel {
             gpu_busy_permille: self.gpu.permille(from_ns, to_ns, self.now_ns, columns),
             scopes: self.scopes.segments(from_ns, to_ns),
             marks: self.scopes.marks(from_ns, to_ns),
+            disk_read_bytes: self.host.disk_lane(from_ns, to_ns, columns),
+            cpu_busy_permille: self.host.cpu_lane(from_ns, to_ns, columns),
         }
     }
 
@@ -176,6 +198,21 @@ impl FlowModel {
 
     pub fn step(&self) -> StepCard {
         self.scopes.step()
+    }
+
+    /// Disk reads of the traced tree.
+    pub fn disk(&self) -> DiskNow {
+        self.host.disk(self.now_ns)
+    }
+
+    /// Load of the machine's cores and CPU use of the traced tree.
+    pub fn cpu(&self) -> CpuNow {
+        self.host.cpu(self.now_ns)
+    }
+
+    /// Processes whose counters the model currently remembers.
+    pub fn tracked_processes(&self) -> usize {
+        self.host.tracked_processes()
     }
 
     /// Model files opened, most recent first.

@@ -215,19 +215,26 @@ fn rebuild_equals_incremental_ingest() {
         completed(3 * SEC, 1),
         scheduled(4 * SEC, 2),
         devmem(5 * SEC, 80 * MIB, 26 * GIB),
+        footprint_io(6 * SEC, 100, 10 * MIB, SEC),
+        cores(6 * SEC, &[100, 900], 1),
+        footprint_io(8 * SEC, 100, 210 * MIB, 4 * SEC),
+        cores(8 * SEC, &[500, 700], 1),
     ];
     let mut inc = FlowModel::new(None);
     for e in &events {
         inc.ingest(e);
     }
     let rebuilt = FlowModel::rebuild(None, &events);
+    assert_eq!(rebuilt.disk(), inc.disk());
+    assert_eq!(rebuilt.cpu(), inc.cpu());
+    assert!(inc.disk().read_bytes_per_s.is_some() && inc.cpu().cores.is_some());
     assert_eq!(rebuilt.memory(), inc.memory());
     assert_eq!(rebuilt.now_ns(), inc.now_ns());
     assert_eq!(rebuilt.lanes(0, 10 * SEC, 40), inc.lanes(0, 10 * SEC, 40));
     assert_eq!(rebuilt.gpu(), inc.gpu());
     assert_eq!(rebuilt.step(), inc.step());
     assert_eq!(rebuilt.files(), inc.files());
-    assert_eq!(rebuilt.span_ns(), Some((1, 5 * SEC)));
+    assert_eq!(rebuilt.span_ns(), Some((1, 8 * SEC)));
 }
 
 // ---- activity: GPU occupancy, scopes, step card, opened files, lanes ----
@@ -800,4 +807,147 @@ fn set_rebuild_equals_incremental_ingest() {
         rebuilt.followed().unwrap().memory(),
         inc.followed().unwrap().memory()
     );
+}
+
+// ---- disk and CPU activity ------------------------------------------------
+
+#[test]
+fn a_session_without_the_counters_reports_disk_and_cpu_as_not_recorded() {
+    // Sessions recorded by 0.32 and earlier: footprints, no counters, no
+    // core samples. "Not recorded" must not read as zero.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint(SEC, 100, GIB));
+    m.ingest(&footprint(3 * SEC, 100, GIB));
+    assert_eq!(m.disk().read_bytes_per_s, None);
+    assert_eq!(m.cpu().process_permille, None);
+    assert_eq!(m.cpu().cores, None);
+    let lanes = m.lanes(0, 4 * SEC, 8);
+    assert_eq!(lanes.disk_read_bytes, None);
+    assert_eq!(lanes.cpu_busy_permille, None);
+}
+
+#[test]
+fn the_first_sample_of_a_process_is_a_baseline_not_a_burst() {
+    // The counters are cumulative since the process started: its history
+    // before the first sample did not happen during this tick.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 5 * GIB, 60 * SEC));
+    assert_eq!(m.disk().read_bytes_per_s, None);
+    assert_eq!(m.cpu().process_permille, None);
+    assert_eq!(m.lanes(0, 2 * SEC, 4).disk_read_bytes, Some(vec![0; 4]));
+}
+
+#[test]
+fn a_rate_is_what_was_read_between_two_samples_over_the_time_between_them() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 0, 0));
+    m.ingest(&footprint_io(3 * SEC, 100, 200 * MIB, 3 * SEC));
+    let disk = m.disk();
+    assert_eq!(disk.read_bytes_per_s, Some(100 * MIB));
+    assert_eq!(disk.read_total_bytes, Some(200 * MIB));
+    // 3 CPU-seconds in 2 s of wall time: one and a half cores.
+    assert_eq!(m.cpu().process_permille, Some(1500));
+    // The bytes are spread over the interval they were read in, not piled
+    // on the instant the sample arrived.
+    let lane = m.lanes(SEC, 3 * SEC, 4).disk_read_bytes.unwrap();
+    assert_eq!(lane, vec![50 * MIB; 4]);
+    let all = m.lanes(0, 4 * SEC, 4).disk_read_bytes.unwrap();
+    assert_eq!(all, vec![0, 100 * MIB, 100 * MIB, 0]);
+}
+
+#[test]
+fn the_tree_rate_sums_its_processes() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 0, 0));
+    m.ingest(&footprint_io(SEC + 1_000, 101, 0, 0));
+    m.ingest(&footprint_io(3 * SEC, 100, 100 * MIB, SEC));
+    m.ingest(&footprint_io(3 * SEC + 1_000, 101, 60 * MIB, SEC));
+    assert_eq!(m.disk().read_bytes_per_s, Some(80 * MIB));
+    assert_eq!(m.cpu().process_permille, Some(1000));
+    // The next tick replaces the figure, it does not add to it.
+    m.ingest(&footprint_io(5 * SEC, 100, 100 * MIB, SEC));
+    m.ingest(&footprint_io(5 * SEC + 1_000, 101, 60 * MIB, SEC));
+    assert_eq!(m.disk().read_bytes_per_s, Some(0));
+    assert_eq!(m.disk().read_total_bytes, Some(160 * MIB));
+}
+
+#[test]
+fn a_counter_going_backwards_is_a_new_process_not_a_negative_rate() {
+    // The kernel reuses pid numbers: the newcomer's counters start over.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 9 * GIB, 50 * SEC));
+    m.ingest(&footprint_io(3 * SEC, 100, MIB, SEC / 10));
+    assert_eq!(m.disk().read_bytes_per_s, None);
+    assert_eq!(m.disk().read_total_bytes, Some(0));
+    m.ingest(&footprint_io(5 * SEC, 100, 3 * MIB, SEC / 10));
+    assert_eq!(m.disk().read_bytes_per_s, Some(MIB));
+}
+
+#[test]
+fn a_process_that_left_the_tree_stops_counting() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 0, 0));
+    m.ingest(&footprint_io(3 * SEC, 100, 200 * MIB, 2 * SEC));
+    assert!(m.disk().read_bytes_per_s.is_some());
+    // No sample for 7 s: the last figure is no longer "now".
+    m.ingest(&mark(10 * SEC, "later"));
+    assert_eq!(m.disk().read_bytes_per_s, None);
+    assert_eq!(m.cpu().process_permille, None);
+    assert_eq!(m.disk().read_total_bytes, Some(200 * MIB));
+}
+
+#[test]
+fn cores_are_the_latest_sample_and_go_stale() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&cores(2 * SEC, &[100, 200, 900, 1000], 2));
+    m.ingest(&cores(4 * SEC, &[0, 400, 800, 400], 2));
+    let now = m.cpu().cores.unwrap();
+    assert_eq!(now.busy_permille, vec![0, 400, 800, 400]);
+    assert_eq!(now.efficiency_cores, 2);
+    m.ingest(&mark(11 * SEC, "later"));
+    assert_eq!(m.cpu().cores, None);
+}
+
+#[test]
+fn the_cpu_lane_is_the_mean_load_of_the_cores_over_each_column() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&cores(2 * SEC, &[0, 0], 0)); // baseline: its period is unknown
+    m.ingest(&cores(4 * SEC, &[1000, 0], 0)); // mean 500 over 2 s..4 s
+    m.ingest(&cores(6 * SEC, &[1000, 1000], 0)); // mean 1000 over 4 s..6 s
+    let lane = m.lanes(0, 8 * SEC, 4).cpu_busy_permille.unwrap();
+    assert_eq!(lane, vec![0, 500, 1000, 0]);
+}
+
+#[test]
+fn tracked_processes_are_capped() {
+    // A build system forking thousands of short-lived children must not
+    // grow the model without bound; the long-lived root keeps its baseline.
+    let mut m = FlowModel::new(None);
+    m.ingest(&footprint_io(SEC, 100, 0, 0));
+    for i in 0..5_000u32 {
+        let t = 2 * SEC + u64::from(i) * 1_000_000;
+        m.ingest(&footprint_io(t, 100, u64::from(i) * MIB, 0));
+        m.ingest(&footprint_io(t, 1_000 + i, 0, 0));
+    }
+    assert!(m.tracked_processes() <= 256);
+    assert_eq!(m.disk().read_total_bytes, Some(4_999 * MIB));
+}
+
+#[test]
+fn the_machine_s_cores_are_known_without_any_recording() {
+    // The global probe samples into the ambient session: that is what the
+    // waiting screen shows, and it must not pass for a recording.
+    let ambient = Uuid::from_u128(0xa3b1);
+    let mut set = FlowSet::new(FollowMode::Live, None);
+    assert!(set.host_cores().is_none());
+    set.ingest(&cores_in(ambient, None, SEC, &[100, 900], 1));
+    assert_eq!(set.recordings(), 0);
+    assert_eq!(set.host_cores().unwrap().busy_permille, vec![100, 900]);
+    // A recording has its own samples; the machine's stay the machine's.
+    set.ingest(&started(2 * SEC, A, Some(100)));
+    set.ingest(&cores_in(A, Some(100), 3 * SEC, &[500, 500], 1));
+    set.ingest(&cores_in(ambient, None, 4 * SEC, &[0, 0], 1));
+    let followed = set.followed().unwrap().cpu().cores.unwrap();
+    assert_eq!(followed.busy_permille, vec![500, 500]);
+    assert_eq!(set.host_cores().unwrap().busy_permille, vec![0, 0]);
 }
