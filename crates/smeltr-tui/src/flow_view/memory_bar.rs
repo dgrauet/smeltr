@@ -2,7 +2,7 @@
 //! buffer, and the model files opened.
 
 use super::palette::Palette;
-use crate::flow::{MemoryMap, OpenedFile, Role, Scale};
+use crate::flow::{DiskNow, MemoryMap, OpenedFile, Role, Scale};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -124,6 +124,9 @@ fn title(mem: &MemoryMap) -> String {
 fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
     let chip = |color: Color| Span::styled("■ ", Style::default().fg(color));
     let dim = Style::default().fg(palette.dim());
+    // Nothing of a traced process is known (the machine at rest): no
+    // buffer figures to give, not even zeros.
+    let traced = mem.buffers_bytes > 0 || mem.unseen_bytes > 0 || mem.process_rest_bytes.is_some();
     let mut spans = vec![
         chip(palette.tile(Role::LongLived, u64::MAX)),
         // `~`: estimated from how long buffers have been alive.
@@ -137,6 +140,9 @@ fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
             binary_bytes(mem.buffers_bytes.saturating_sub(mem.long_lived_bytes))
         )),
     ];
+    if !traced {
+        spans.clear();
+    }
     if mem.small_count > 0 {
         // Small buffers are counted in the two figures above.
         spans.push(Span::styled(
@@ -294,10 +300,24 @@ pub fn render_memory(
 
 /// The model files the program opened, most recent first. MLX loads lazily,
 /// so this is what was opened, not what has arrived in memory.
-pub fn render_files(frame: &mut Frame, area: Rect, files: &[OpenedFile]) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title("SSD — files opened");
+/// Below this the traced tree is not loading anything: log lines and
+/// bytecode caches read a few kilobytes now and then.
+const DISK_FLOOR_BYTES_PER_S: u64 = 1 << 20;
+
+pub fn render_files(frame: &mut Frame, area: Rect, files: &[OpenedFile], disk: &DiskNow) {
+    // The rate is measured (physical reads of the traced tree); without the
+    // counter the box only lists files and claims nothing about the disk.
+    let title = match disk.read_bytes_per_s {
+        Some(rate) if rate >= DISK_FLOOR_BYTES_PER_S => {
+            format!("SSD — reading {}/s", binary_bytes(rate))
+        }
+        Some(_) => "SSD — idle".to_string(),
+        None => "SSD — files opened".to_string(),
+    };
+    let mut block = Block::default().borders(Borders::ALL).title(title);
+    if let Some(total) = disk.read_total_bytes {
+        block = block.title_bottom(format!("read {} from disk", binary_bytes(total)));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

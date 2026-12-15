@@ -68,6 +68,27 @@ pub struct MemoryMap {
     pub other_bytes: Option<u64>,
 }
 
+impl MemoryMap {
+    /// The machine with nothing traced: what is in use and what is free.
+    pub fn machine_at_rest(ram_bytes: u64, in_use_bytes: u64) -> Self {
+        Self {
+            scale: Scale::PhysicalRam,
+            scale_bytes: ram_bytes,
+            budget_bytes: None,
+            tiles: Vec::new(),
+            small_count: 0,
+            small_bytes: 0,
+            small_long_lived_bytes: 0,
+            unseen_bytes: 0,
+            buffers_bytes: 0,
+            long_lived_bytes: 0,
+            cache_bytes: None,
+            process_rest_bytes: None,
+            other_bytes: Some(in_use_bytes.min(ram_bytes)),
+        }
+    }
+}
+
 /// How far above the buffers seen the first device sample must be for the
 /// model to conclude it attached mid-run.
 const ATTACH_TOLERANCE_BYTES: u64 = 64 << 20;

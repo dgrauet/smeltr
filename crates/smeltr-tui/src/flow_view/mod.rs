@@ -1,15 +1,17 @@
 //! Drawing the flow view with ratatui. Everything shown comes from
 //! `crate::flow`; nothing here computes a figure of its own.
 
+mod cpu_box;
 mod lanes;
 mod memory_bar;
 mod palette;
 
+pub use cpu_box::render_cpu;
 pub use lanes::ordinal;
 pub use memory_bar::{render_files, render_memory};
 pub use palette::{ColorDepth, Palette};
 
-use crate::flow::{FlowModel, FlowSet};
+use crate::flow::{CpuNow, FlowModel, FlowSet, MemoryMap};
 use crate::render::mmss;
 use crate::state::UiState;
 use lanes::TimeRange;
@@ -68,6 +70,7 @@ fn header(set: &FlowSet, ctx: FlowCtx<'_>) -> String {
     if let (Some(index), true) = (set.followed_index(), set.recordings() > 1) {
         header.push_str(&format!(" · {}/{} (n: next)", index + 1, set.recordings()));
     }
+    header.push_str(" · f: panels");
     header
 }
 
@@ -114,13 +117,42 @@ fn top_kernel(ui: &UiState) -> Option<(String, u64)> {
     Some((name, percent as u64))
 }
 
-fn render_waiting(frame: &mut Frame, area: Rect, set: &FlowSet) {
+/// No recording to follow: the machine at rest, and how to start one.
+fn render_waiting(frame: &mut Frame, area: Rect, set: &FlowSet, full: bool, palette: &Palette) {
     let width = usize::from(area.width);
-    let mut lines = vec![Line::from(truncate(
-        "Waiting for a recording — start one with: smeltr record -- <command>",
-        width,
-    ))];
-    if let (Some(in_use), Some(machine)) = (set.system_in_use(), set.machine()) {
+    let waiting = "Waiting for a recording — start one with: smeltr record -- <command>";
+    let at_rest = set.system_in_use().zip(set.machine());
+    if let (Some((in_use, machine)), true) = (at_rest, full) {
+        let memory = MemoryMap::machine_at_rest(machine.ram_bytes, in_use);
+        render_memory(
+            frame,
+            Rect::new(area.x, area.y, area.width, MEMORY_BOX_ROWS),
+            &memory,
+            0,
+            palette,
+        );
+        let cpu = CpuNow {
+            cores: set.host_cores().cloned(),
+            process_permille: None,
+        };
+        let y = area.y + MEMORY_BOX_ROWS;
+        render_cpu(
+            frame,
+            Rect::new(area.x, y, area.width, GPU_BOX_ROWS),
+            &cpu,
+            palette,
+        );
+        let below = y + GPU_BOX_ROWS;
+        let rest = (area.y + area.height).saturating_sub(below);
+        let rect = Rect::new(area.x, below + rest / 2, area.width, rest - rest / 2);
+        frame.render_widget(
+            Paragraph::new(truncate(waiting, width)).alignment(Alignment::Center),
+            rect,
+        );
+        return;
+    }
+    let mut lines = vec![Line::from(truncate(waiting, width))];
+    if let Some((in_use, machine)) = at_rest {
         lines.push(Line::from(truncate(
             &format!(
                 "Machine: {} / {} in use",
@@ -140,7 +172,6 @@ fn render_waiting(frame: &mut Frame, area: Rect, set: &FlowSet) {
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
 }
 
-/// Draws the flow view. Returns `false`, drawing nothing, when `area` is
 /// too small for it: the caller then draws the classic panels.
 pub fn render_flow(
     frame: &mut Frame,
@@ -163,7 +194,7 @@ pub fn render_flow(
     );
     let body = row(area.y + 1, area.height - 1);
     let Some(model) = set.followed() else {
-        render_waiting(frame, body, set);
+        render_waiting(frame, body, set, layout == FlowLayout::Full, palette);
         return true;
     };
 
@@ -175,6 +206,7 @@ pub fn render_flow(
             frame,
             Rect::new(area.x, y, files_width, MEMORY_BOX_ROWS),
             model.files(),
+            &model.disk(),
         );
         render_memory(
             frame,
@@ -189,9 +221,16 @@ pub fn render_flow(
             palette,
         );
         y += MEMORY_BOX_ROWS;
+        let cpu_width = area.width / 2;
+        render_cpu(
+            frame,
+            Rect::new(area.x, y, cpu_width, GPU_BOX_ROWS),
+            &model.cpu(),
+            palette,
+        );
         lanes::render_gpu(
             frame,
-            row(y, GPU_BOX_ROWS),
+            Rect::new(area.x + cpu_width, y, area.width - cpu_width, GPU_BOX_ROWS),
             &model.gpu(),
             top_kernel(ui),
             palette,

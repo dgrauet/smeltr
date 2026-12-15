@@ -128,6 +128,16 @@ impl Palette {
         self.pick((120, 200, 130), 114)
     }
 
+    /// Disk reads: the lane and the SSD box.
+    pub fn disk(&self) -> Color {
+        self.pick((205, 150, 90), 173)
+    }
+
+    /// CPU load: the lane and the cores of the CPU box.
+    pub fn cpu(&self) -> Color {
+        self.pick((185, 140, 215), 140)
+    }
+
     /// The memory lane.
     pub fn memory_lane(&self) -> Color {
         self.pick((90, 165, 215), 74)

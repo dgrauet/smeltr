@@ -8,10 +8,13 @@ use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 use ratatui::{Frame, Terminal};
 use smeltr_core::event::Event;
-use smeltr_tui::flow::{FlowModel, FlowSet, FollowMode, MemoryMap, OpenedFile, Role, Scale, Tile};
+use smeltr_tui::flow::{
+    Cores, CpuNow, DiskNow, FlowModel, FlowSet, FollowMode, MemoryMap, OpenedFile, Role, Scale,
+    Tile,
+};
 use smeltr_tui::flow_view::{
-    layout_for, ordinal, render_files, render_flow, render_memory, ColorDepth, FlowCtx, FlowLayout,
-    Palette,
+    layout_for, ordinal, render_cpu, render_files, render_flow, render_memory, ColorDepth, FlowCtx,
+    FlowLayout, Palette,
 };
 use smeltr_tui::render::{render, FlowOverlay, Panel, RenderCtx, RenderOverlay, ReplayGauge};
 use smeltr_tui::state::UiState;
@@ -384,7 +387,7 @@ fn files_box_lists_names_and_survives_non_ascii_and_narrow_widths() {
             opened_ns: 1,
         },
     ];
-    let out = dump_of(40, 6, |f| render_files(f, f.area(), &files));
+    let out = dump_of(40, 6, |f| render_files(f, f.area(), &files, &NO_DISK));
     assert!(out.contains("SSD"), "{out}");
     assert!(out.contains("vae.safetensors"), "{out}");
     assert!(
@@ -396,9 +399,9 @@ fn files_box_lists_names_and_survives_non_ascii_and_narrow_widths() {
     let second = out.lines().position(|l| l.contains("vae")).unwrap();
     assert!(first < second, "most recent first:\n{out}");
     for w in [1, 2, 5, 12] {
-        let _ = dump_of(w, 5, |f| render_files(f, f.area(), &files));
+        let _ = dump_of(w, 5, |f| render_files(f, f.area(), &files, &NO_DISK));
     }
-    let empty = dump_of(40, 6, |f| render_files(f, f.area(), &[]));
+    let empty = dump_of(40, 6, |f| render_files(f, f.area(), &[], &NO_DISK));
     assert!(empty.contains("no model file opened yet"), "{empty}");
 }
 
@@ -407,6 +410,49 @@ fn files_box_lists_names_and_survives_non_ascii_and_narrow_widths() {
 /// One recording, 60 s: two model files opened, memory climbing to 12 GiB
 /// of a 24 GiB budget, the GPU busy from 20 s on, a `denoise` scope open
 /// since 10 s whose third `UNet` pass is running.
+const NO_DISK: DiskNow = DiskNow {
+    read_bytes_per_s: None,
+    read_total_bytes: None,
+};
+
+/// `sample_session` as a 0.33 daemon records it: the traced process reads
+/// 300 MiB/s from disk between 2 s and 10 s, and four cores (two of them
+/// efficiency cores) are sampled every 2 s, loaded from 20 s on.
+fn io_session() -> Vec<Event> {
+    let mut events = sample_session();
+    let mut read = 0;
+    for t in (0..=60u64).step_by(2) {
+        if (4..=10).contains(&t) {
+            read += 600 * MIB;
+        }
+        events.push(footprint_io(t * SEC + 7, 100, read, t * SEC * 3 / 2));
+        let load: [u16; 4] = if t > 20 {
+            [100, 200, 1000, 900]
+        } else {
+            [0, 0, 100, 0]
+        };
+        events.push(cores(t * SEC + 8, &load, 2));
+    }
+    events.sort_by_key(|e| e.ts_mono_ns);
+    events
+}
+
+fn lane_row(buffer: &Buffer, label: &str) -> String {
+    dump(buffer)
+        .lines()
+        .find(|l| l.starts_with(label))
+        .unwrap_or_else(|| panic!("no {label} lane in:\n{}", dump(buffer)))
+        .to_string()
+}
+
+fn ink(row: &str) -> Vec<usize> {
+    row.chars()
+        .enumerate()
+        .filter(|(_, c)| "▁▂▃▄▅▆▇█".contains(*c))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn sample_session() -> Vec<Event> {
     let mut events = vec![
         started(0, S, Some(100)),
@@ -543,10 +589,9 @@ fn full_layout_shows_every_part_for_a_replayed_recording() {
     ] {
         assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
     }
-    assert!(
-        !out.contains("CPU"),
-        "the CPU box arrives in step 2:\n{out}"
-    );
+    // This session predates the disk and CPU data: the box is there and
+    // says so.
+    assert!(out.contains("CPU") && out.contains("not recorded"), "{out}");
 }
 
 #[test]
@@ -578,7 +623,7 @@ fn an_idle_live_tui_says_it_is_waiting() {
     let out = dump(&buf);
     assert!(out.contains("Waiting for a recording"), "{out}");
     assert!(out.contains("smeltr record -- <command>"), "{out}");
-    assert!(out.contains("8.00 GiB / 32.00 GiB in use"), "{out}");
+    assert!(out.contains("8.00 GiB / 32.00 GiB"), "{out}");
     // Nothing known about the machine: no made-up figure.
     let bare = FlowSet::new(FollowMode::Live, None);
     let (_, buf) = flow(120, 30, &bare, &UiState::default(), ctx_live());
@@ -852,6 +897,183 @@ fn flow_view_never_panics_across_sizes() {
     let _ = flow(120, 30, &empty, &UiState::default(), zero);
     let one = FlowSet::rebuild(FollowMode::Replay, None, &[mark(5, "only")]);
     let _ = flow(120, 30, &one, &UiState::default(), zero);
+}
+
+// ---- disk and CPU ----
+
+#[test]
+fn the_ssd_box_says_what_is_being_read_right_now() {
+    let files = [OpenedFile {
+        name: "unet.safetensors".into(),
+        size_bytes: 4 * GIB,
+        opened_ns: 0,
+    }];
+    let title = |disk: DiskNow| dump_of(48, 6, |f| render_files(f, f.area(), &files, &disk));
+    let reading = title(DiskNow {
+        read_bytes_per_s: Some(300 * MIB),
+        read_total_bytes: Some(3 * GIB / 2),
+    });
+    assert!(reading.contains("SSD — reading 300.0 MiB/s"), "{reading}");
+    // What actually came off the disk: against a 4 GiB file it tells a
+    // partly cached load from a cold one.
+    assert!(reading.contains("read 1.50 GiB from disk"), "{reading}");
+    let idle = title(DiskNow {
+        read_bytes_per_s: Some(200 * 1024),
+        read_total_bytes: Some(3 * GIB / 2),
+    });
+    assert!(idle.contains("SSD — idle"), "{idle}");
+    // A session without the counter claims nothing about the disk.
+    let unknown = title(NO_DISK);
+    assert!(unknown.contains("SSD — files opened"), "{unknown}");
+    assert!(!unknown.contains("idle") && !unknown.contains("from disk"));
+}
+
+#[test]
+fn the_cpu_box_groups_performance_and_efficiency_cores() {
+    let cpu = CpuNow {
+        cores: Some(Cores {
+            // Kernel order: efficiency cores first.
+            busy_permille: vec![100, 1000, 500, 0],
+            efficiency_cores: 2,
+        }),
+        process_permille: Some(1500),
+    };
+    let out = dump_of(60, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    assert!(out.contains("CPU"), "{out}");
+    // Performance cores are shown first: they are where inference runs.
+    assert!(out.contains("P ▄▁  E ▁█"), "{out}");
+    assert!(out.contains("process 150 %"), "{out}");
+}
+
+#[test]
+fn the_cpu_box_without_performance_levels_is_one_group() {
+    let cpu = CpuNow {
+        cores: Some(Cores {
+            busy_permille: vec![1000, 0, 500],
+            efficiency_cores: 0,
+        }),
+        process_permille: None,
+    };
+    let out = dump_of(60, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    assert!(out.contains("█▁▄"), "{out}");
+    assert!(!out.contains("P ") && !out.contains("E ") && !out.contains("process"));
+}
+
+#[test]
+fn the_cpu_box_of_an_older_session_says_not_recorded() {
+    let cpu = CpuNow {
+        cores: None,
+        process_permille: None,
+    };
+    let out = dump_of(60, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    assert!(out.contains("not recorded"), "{out}");
+    for w in [0u16, 1, 2, 5, 12] {
+        let _ = dump_of(w, 3, |f| render_cpu(f, f.area(), &cpu, &tc()));
+    }
+}
+
+#[test]
+fn disk_and_cpu_lanes_show_when_the_work_happened() {
+    let events = io_session();
+    let whole = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    // Scrubbed to 15 s: the lanes still show the rest of the session.
+    let upto = events.partition_point(|e| e.ts_mono_ns <= 15 * SEC);
+    let played = FlowSet::rebuild(FollowMode::Replay, None, &events[..upto]);
+    let ctx = FlowCtx {
+        mode_label: "replay",
+        replay: Some((15 * SEC, 60 * SEC)),
+        whole: Some(&whole),
+    };
+    let (_, buf) = flow(110, 30, &played, &UiState::default(), ctx);
+    // 100 plot columns for 60 s: reads from 2 s to 10 s, load after 20 s.
+    let disk = ink(&lane_row(&buf, "disk"));
+    assert!(!disk.is_empty(), "{}", dump(&buf));
+    assert!(
+        disk.iter().all(|c| (10 + 2..=10 + 19).contains(c)),
+        "{disk:?}"
+    );
+    let cpu = lane_row(&buf, "cpu");
+    let loaded = ink(&cpu).into_iter().filter(|c| *c > 10 + 40).count();
+    assert!(loaded > 50, "{cpu}");
+    // Every lane is there, in the order the data flows.
+    let labels: Vec<usize> = ["disk", "memory", "gpu", "cpu", "scopes"]
+        .iter()
+        .map(|label| {
+            let at = dump(&buf).lines().position(|l| l.starts_with(label));
+            at.unwrap_or_else(|| panic!("no {label} lane"))
+        })
+        .collect();
+    assert!(labels.windows(2).all(|w| w[0] < w[1]), "{labels:?}");
+}
+
+#[test]
+fn lanes_of_a_session_without_the_data_say_not_recorded() {
+    // Sessions recorded by 0.32 and earlier: an empty lane would read as
+    // "the disk was idle", which nobody measured.
+    let set = replay_set();
+    for (w, h) in [(110u16, 30u16), (60, 12)] {
+        let (_, buf) = flow(w, h, &set, &UiState::default(), ctx_replay());
+        for label in ["disk", "cpu"] {
+            let row = lane_row(&buf, label);
+            assert!(row.contains("not recorded"), "{w}x{h}: {row}");
+            assert!(ink(&row).is_empty(), "{row}");
+        }
+    }
+    let io = FlowSet::rebuild(FollowMode::Replay, None, &io_session());
+    let (_, buf) = flow(110, 30, &io, &UiState::default(), ctx_replay());
+    for label in ["disk", "cpu"] {
+        assert!(!lane_row(&buf, label).contains("not recorded"));
+    }
+}
+
+#[test]
+fn the_full_layout_has_the_cpu_box_beside_the_gpu_box() {
+    let io = FlowSet::rebuild(FollowMode::Replay, None, &io_session());
+    let (_, buf) = flow(120, 30, &io, &UiState::default(), ctx_replay());
+    let out = dump(&buf);
+    let row = out
+        .lines()
+        .find(|l| l.contains("CPU") && l.contains("GPU"))
+        .unwrap_or_else(|| panic!("CPU and GPU boxes not on one row:\n{out}"));
+    assert!(row.find("CPU") < row.find("GPU"));
+    assert!(out.contains("P ") && out.contains("E "), "{out}");
+    assert!(out.contains("SSD — idle"), "{out}"); // at 60 s nothing is read
+    assert!(out.contains("f: panels"), "{out}");
+}
+
+#[test]
+fn with_no_recording_the_machine_at_rest_is_drawn() {
+    let ambient = Uuid::from_u128(0xa3b1);
+    let mut set = FlowSet::new(FollowMode::Live, Some(machine(32 * GIB)));
+    set.ingest(&vm(1, 4 * GIB, 4 * GIB, 0));
+    set.ingest(&cores_in(ambient, None, 2, &[100, 100, 900, 300], 2));
+    let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx_live());
+    let out = dump(&buf);
+    assert!(out.contains("Waiting for a recording"), "{out}");
+    assert!(
+        out.contains("Unified memory — 8.00 GiB / 32.00 GiB"),
+        "{out}"
+    );
+    assert!(out.contains("P ▇▂  E ▁▁"), "{out}");
+    // No process is traced: nothing may be labelled as one.
+    assert!(
+        !out.contains("process") && !out.contains("long-lived"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_new_parts_never_panic_across_sizes() {
+    let io = FlowSet::rebuild(FollowMode::Replay, None, &io_session());
+    let mut idle = FlowSet::new(FollowMode::Live, Some(machine(32 * GIB)));
+    idle.ingest(&vm(1, 4 * GIB, 4 * GIB, 0));
+    idle.ingest(&cores_in(Uuid::from_u128(9), None, 2, &[1000; 64], 200));
+    for w in [1u16, 20, 59, 60, 61, 99, 100, 101, 250] {
+        for h in [1u16, 11, 12, 13, 27, 28, 29, 90] {
+            let _ = flow(w, h, &io, &UiState::default(), ctx_replay());
+            let _ = flow(w, h, &idle, &UiState::default(), ctx_live());
+        }
+    }
 }
 
 // ---- through the app's top-level render ----

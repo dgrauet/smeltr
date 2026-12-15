@@ -109,28 +109,50 @@ fn hold_between_samples(values: &mut [u64], upto: usize) {
 /// How the rows of the lane area are shared out.
 struct Rows {
     ruler: u16,
+    disk: Rect,
     memory: Rect,
     gpu: Rect,
+    cpu: Rect,
     scopes: u16,
 }
 
 fn rows(area: Rect) -> Option<Rows> {
-    // Ruler, scopes, and at least one row for each chart.
-    if area.height < 4 || area.width <= GUTTER {
+    // Ruler, scopes, and at least one row for each of the four charts.
+    if area.height < 6 || area.width <= GUTTER {
         return None;
     }
     let charts = area.height - 2;
-    let gpu_rows = (charts / 3).max(1);
-    let memory_rows = charts - gpu_rows;
+    // Disk and CPU are thin lanes: when something happened matters there,
+    // more than how much. Memory and GPU share the rest two to one.
+    let thin = if charts >= 10 { 2 } else { 1 };
+    let rest = charts - 2 * thin;
+    let gpu_rows = (rest / 3).max(1);
+    let memory_rows = rest - gpu_rows;
     let plot = |y: u16, height: u16| Rect::new(area.x + GUTTER, y, area.width - GUTTER, height);
-    let memory = plot(area.y + 1, memory_rows);
+    let disk = plot(area.y + 1, thin);
+    let memory = plot(disk.y + thin, memory_rows);
     let gpu = plot(memory.y + memory_rows, gpu_rows);
+    let cpu = plot(gpu.y + gpu_rows, thin);
     Some(Rows {
         ruler: area.y,
+        disk,
         memory,
         gpu,
-        scopes: gpu.y + gpu_rows,
+        cpu,
+        scopes: cpu.y + thin,
     })
+}
+
+/// A lane the session has no data for: said in words, so that an empty
+/// chart is not read as a quiet disk or an idle machine.
+fn not_recorded(buf: &mut Buffer, plot: Rect, palette: &Palette) {
+    let dim = Style::default().fg(palette.dim());
+    let y = plot.y;
+    let label = " not recorded ";
+    put(buf, plot.x, y, &"·".repeat(usize::from(plot.width)), dim);
+    if usize::from(plot.width) > label.len() {
+        put(buf, plot.x + 1, y, label, dim);
+    }
 }
 
 pub(super) fn render_lanes(
@@ -195,6 +217,16 @@ pub(super) fn render_lanes(
     }
     draw_area(buf, rows.memory, &memory, scale, palette.memory_lane());
 
+    // Disk reads, scaled to the busiest column of the range.
+    put(buf, area.x, rows.disk.y, "disk", Style::default());
+    match &lanes.disk_read_bytes {
+        Some(read) => {
+            let peak = read.iter().copied().max().unwrap_or(0);
+            draw_area(buf, rows.disk, read, peak, palette.disk());
+        }
+        None => not_recorded(buf, rows.disk, palette),
+    }
+
     // GPU occupancy, 0 to 100 %.
     put(buf, area.x, rows.gpu.y, "gpu", Style::default());
     if rows.gpu.height >= 2 {
@@ -206,6 +238,16 @@ pub(super) fn render_lanes(
         .map(|p| u64::from(*p))
         .collect();
     draw_area(buf, rows.gpu, &busy, 1000, palette.gpu());
+
+    // Mean load of the machine's cores, 0 to 100 %.
+    put(buf, area.x, rows.cpu.y, "cpu", Style::default());
+    match &lanes.cpu_busy_permille {
+        Some(load) => {
+            let load: Vec<u64> = load.iter().map(|p| u64::from(*p)).collect();
+            draw_area(buf, rows.cpu, &load, 1000, palette.cpu());
+        }
+        None => not_recorded(buf, rows.cpu, palette),
+    }
 
     // Scopes: `name ───┤`, an open one running up to now. A scope too
     // short to hold its name is named in the gap that follows it.
