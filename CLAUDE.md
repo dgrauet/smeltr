@@ -279,6 +279,13 @@ CBOR length-prefixed frames over a Unix socket. See
   Do not "optimise" this into syscalls: `proc_pid_rusage` and
   `proc_pidinfo(PROC_PIDTBSDINFO)` both return EPERM on root-owned
   processes, i.e. exactly the daemons worth flagging (#217).
+- `SMELTR_CPU_PERIOD_MS=<n>` — cadence of the per-core CPU load samples
+  (`CpuCoreSample`, default 2000), read by `CpuProbe::default_period()` in the
+  **daemon** process like the footprint one. One `host_processor_info` call per
+  tick. The probe runs twice: globally (ambient session, the machine at rest) and
+  once per recording, emitted under the recorded pid so a replay has the samples.
+  Efficiency cores come first in the kernel's core order (measured on an M2 Pro);
+  the payload says how many.
 - `SMELTR_FOOTPRINT_PERIOD_MS=<n>` — sampling cadence for `phys_footprint`
   over the traced process tree (default 2000, aligned with the `proc` probe).
   Read by `FootprintProbe::default_period()`, which runs inside the

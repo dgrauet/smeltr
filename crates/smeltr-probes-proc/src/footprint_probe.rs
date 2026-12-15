@@ -45,9 +45,9 @@ pub fn sample_tree(root_pid: u32) -> Vec<Payload> {
                 phys_footprint_bytes: f.phys_bytes,
                 lifetime_max_phys_footprint_bytes: f.lifetime_max_bytes,
                 is_traced_root: node.pid == root_pid,
-                disk_read_bytes: None,
-                disk_written_bytes: None,
-                cpu_time_ns: None,
+                disk_read_bytes: Some(f.disk_read_bytes),
+                disk_written_bytes: Some(f.disk_written_bytes),
+                cpu_time_ns: Some(f.cpu_time_ns),
             })
         })
         .collect()
@@ -136,6 +136,22 @@ mod tests {
     }
 
     #[test]
+    fn sample_tree_reports_the_disk_and_cpu_counters() {
+        let payloads = sample_tree(std::process::id());
+        let Some(Payload::ProcFootprint {
+            disk_read_bytes,
+            disk_written_bytes,
+            cpu_time_ns,
+            ..
+        }) = payloads.first()
+        else {
+            panic!("no footprint for this process");
+        };
+        assert!(disk_read_bytes.is_some() && disk_written_bytes.is_some());
+        assert!(cpu_time_ns.is_some_and(|ns| ns > 0));
+    }
+
+    #[test]
     fn sample_tree_marks_root_and_reads_self() {
         let me = std::process::id();
         let payloads = sample_tree(me);
@@ -164,6 +180,9 @@ mod tests {
         assert!(!is_meaningful(&Footprint {
             phys_bytes: 0,
             lifetime_max_bytes: 1234,
+            disk_read_bytes: 0,
+            disk_written_bytes: 0,
+            cpu_time_ns: 0,
         }));
     }
 
@@ -172,6 +191,9 @@ mod tests {
         assert!(is_meaningful(&Footprint {
             phys_bytes: 1,
             lifetime_max_bytes: 1,
+            disk_read_bytes: 0,
+            disk_written_bytes: 0,
+            cpu_time_ns: 0,
         }));
     }
 

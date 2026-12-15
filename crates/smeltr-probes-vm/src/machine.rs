@@ -25,6 +25,12 @@ pub fn machine_info() -> Option<MachineInfo> {
     }
 }
 
+/// An integer sysctl, for the sibling modules of this crate.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
+    sys::read_u64(name)
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
     use std::ffi::CStr;

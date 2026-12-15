@@ -12,6 +12,42 @@ pub struct Footprint {
     /// `ri_lifetime_max_phys_footprint` — maximum reached over the process's
     /// lifetime, in bytes.
     pub lifetime_max_bytes: u64,
+    /// `ri_diskio_bytesread` — bytes physically read from storage since the
+    /// process started. A file served from the page cache adds nothing
+    /// (measured: 1604 MiB safetensors, +1608.9 MiB cold, +0.0 MiB warm).
+    pub disk_read_bytes: u64,
+    /// `ri_diskio_byteswritten`.
+    pub disk_written_bytes: u64,
+    /// User plus system CPU time since the process started.
+    pub cpu_time_ns: u64,
+}
+
+/// Converts the kernel's CPU-time unit to nanoseconds. `proc_pid_rusage`
+/// reports times in mach ticks (125/3 ns each on Apple Silicon, measured:
+/// one CPU-second advances the counter by 24 000 605), not nanoseconds.
+#[cfg(target_os = "macos")]
+fn mach_ticks_to_ns(ticks: u64) -> u64 {
+    static TIMEBASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+    let (numer, denom) = *TIMEBASE.get_or_init(|| {
+        let mut info = Timebase { numer: 0, denom: 0 };
+        // SAFETY: `info` is a valid, writable mach_timebase_info_data_t
+        // (two 32-bit integers).
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc != 0 || info.denom == 0 {
+            (1, 1)
+        } else {
+            (info.numer, info.denom)
+        }
+    });
+    u64::try_from(u128::from(ticks) * u128::from(numer) / u128::from(denom)).unwrap_or(u64::MAX)
 }
 
 /// Reads one PID's footprint. Returns `None` when the process is gone, cannot
@@ -38,6 +74,9 @@ pub fn read_footprint(pid: u32) -> Option<Footprint> {
     Some(Footprint {
         phys_bytes: ri.ri_phys_footprint,
         lifetime_max_bytes: ri.ri_lifetime_max_phys_footprint,
+        disk_read_bytes: ri.ri_diskio_bytesread,
+        disk_written_bytes: ri.ri_diskio_byteswritten,
+        cpu_time_ns: mach_ticks_to_ns(ri.ri_user_time.saturating_add(ri.ri_system_time)),
     })
 }
 
@@ -191,6 +230,39 @@ mod tests {
         // `cargo test -p smeltr-probes-proc` under concurrent allocation
         // (from `finds_spawned_children`), always with a delta of exactly
         // 16384 bytes (one page), e.g. "lifetime_max 1327416 < phys 1343800".
+    }
+
+    #[test]
+    fn cpu_time_advances_with_the_work_done() {
+        let me = std::process::id();
+        let before = read_footprint(me).unwrap().cpu_time_ns;
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(60) {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
+        let spent = read_footprint(me).unwrap().cpu_time_ns - before;
+        // 60 ms of spinning on one thread, other test threads may add
+        // theirs: nanoseconds, not mach ticks (which would read ~1.4 ms).
+        assert!(
+            (30_000_000..5_000_000_000).contains(&spent),
+            "cpu time advanced by {spent} ns"
+        );
+    }
+
+    #[test]
+    fn disk_writes_are_counted() {
+        use std::io::Write;
+        let me = std::process::id();
+        let before = read_footprint(me).unwrap().disk_written_bytes;
+        let path = std::env::temp_dir().join(format!("smeltr-diskio-{me}"));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&vec![0xA5u8; 8 << 20]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        let written = read_footprint(me).unwrap().disk_written_bytes - before;
+        assert!(written >= 4 << 20, "{written} bytes counted for 8 MiB");
     }
 
     #[test]

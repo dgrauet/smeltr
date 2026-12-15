@@ -45,6 +45,10 @@ impl ProbeRuntime {
         sup.add(Box::new(smeltr_probes_vm::VmProbe::new(
             Duration::from_secs(1),
         )));
+        sup.add(Box::new(smeltr_probes_vm::CpuProbe::new(
+            None,
+            smeltr_probes_vm::CpuProbe::default_period(),
+        )));
         sup.add(Box::new(smeltr_probes_proc::ProcProbe::new(
             smeltr_probes_proc::ProcProbe::default_period(),
             10,
@@ -93,6 +97,13 @@ impl ProbeRuntime {
                 smeltr_probes_proc::footprint_probe::FootprintProbe::default_period(),
             ),
         ));
+        // Emitted under the recorded pid so the router files the samples in
+        // this recording: the global probe's land in the ambient session,
+        // which a replay of the recording never reads.
+        sup.add(Box::new(smeltr_probes_vm::CpuProbe::new(
+            Some(pid),
+            smeltr_probes_vm::CpuProbe::default_period(),
+        )));
         let handle = sup.spawn();
         // A pid recorded twice: stop the previous probes, don't orphan them.
         let replaced = self.scoped.lock().await.insert(pid, handle);
@@ -183,5 +194,35 @@ mod tests {
             .iter()
             .any(|e| matches!(e.payload, Payload::MetalBufferFree { buffer_id: 0xdead }));
         assert!(!drained, "the replaced probe was still draining its ring");
+    }
+
+    /// A recording must carry its own core samples, or a replay has none:
+    /// the global probe's go to the ambient session.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_scoped_attach_samples_the_cores_under_that_pid() {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("SMELTR_HOME", home.path());
+        std::env::set_var("SMELTR_CPU_PERIOD_MS", "100");
+        let ambient = Arc::new(ActiveSession::open_new().unwrap());
+        let router = Arc::new(SessionRouter::new(ambient.clone(), None, None));
+        let rt = ProbeRuntime::without_global(Arc::new(DaemonSink {
+            router: router.clone(),
+        }));
+        rt.attach_scoped(4_000_000).await; // no such process
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        rt.detach_scoped(4_000_000).await;
+        std::env::remove_var("SMELTR_CPU_PERIOD_MS");
+
+        ambient.finalize(Some(0), None, "test").unwrap();
+        let dir = smeltr_core::reader::list_sessions().unwrap().remove(0);
+        let samples = smeltr_core::reader::read_events(&dir)
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.pid == Some(4_000_000) && matches!(e.payload, Payload::CpuCoreSample { .. })
+            })
+            .count();
+        assert!(samples >= 2, "{samples} core samples for the recording");
     }
 }
