@@ -1125,7 +1125,7 @@ fn the_app_draws_the_flow_view_under_its_usual_header() {
 fn without_the_flow_overlay_the_classic_panels_are_unchanged() {
     let out = app_frame(140, 44, false, None);
     assert!(
-        out.contains("Metal CBs") && !out.contains("flow ·"),
+        out.contains("Metal CBs") && !out.contains("flow · replay"),
         "{out}"
     );
 }
@@ -1144,6 +1144,20 @@ fn a_terminal_too_small_for_the_flow_view_keeps_the_classic_panels_and_says_why(
     assert!(
         out.contains("snapshot saved") && out.contains("too small"),
         "{out}"
+    );
+}
+
+#[test]
+fn each_view_names_the_key_that_leads_to_the_other() {
+    let panels = app_frame(140, 40, false, None);
+    assert!(
+        panels.contains("f: flow") && !panels.contains("f: panels"),
+        "{panels}"
+    );
+    let flow = app_frame(140, 40, true, None);
+    assert!(
+        flow.contains("f: panels") && !flow.contains("f: flow"),
+        "{flow}"
     );
 }
 

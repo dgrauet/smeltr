@@ -145,6 +145,7 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
                 overlay.status,
                 overlay.replay,
                 overlay.conn_banner,
+                "",
             );
             return;
         }
@@ -188,6 +189,7 @@ fn render_panels(
             overlay.status,
             overlay.replay,
             overlay.conn_banner,
+            "",
         );
         crate::models::render(frame, outer[1], state);
         return;
@@ -225,6 +227,7 @@ fn render_panels(
         overlay.status,
         overlay.replay,
         overlay.conn_banner,
+        " · f: flow",
     );
 
     let mid_rows = Layout::default()
@@ -287,10 +290,11 @@ fn render_timeline(
     status: Option<&str>,
     replay: Option<ReplayGauge>,
     conn_banner: Option<&str>,
+    key_hint: &str,
 ) {
     let pause_tag = if ctx.paused { " [PAUSED]" } else { "" };
     let title = format!(
-        "smeltr · {} · session: {} · events: {}{}",
+        "smeltr · {}{key_hint} · session: {} · events: {}{}",
         ctx.mode_label,
         state.session_short.as_deref().unwrap_or("?"),
         state.events_total,
