@@ -1023,12 +1023,7 @@ fn background_reads_under_the_floor_leave_the_disk_lane_empty() {
     // The lane is two rows high here; the faintest glyphs sit on the lower.
     let text = dump(&buf);
     let top = text.lines().position(|l| l.starts_with("disk")).unwrap();
-    let disk: Vec<usize> = text
-        .lines()
-        .skip(top)
-        .take(2)
-        .flat_map(ink)
-        .collect();
+    let disk: Vec<usize> = text.lines().skip(top).take(2).flat_map(ink).collect();
     assert!(!disk.is_empty(), "{text}");
     // 100 plot columns for 60 s: the load spans columns 33..=50.
     assert!(
@@ -1086,6 +1081,11 @@ fn with_no_recording_the_machine_at_rest_is_drawn() {
         "{out}"
     );
     assert!(out.contains("P ▇▂  E ▁▁"), "{out}");
+    // Nothing is traced, so there is no "other": it is simply what is in use.
+    assert!(
+        out.contains("in use 8.00 GiB") && !out.contains("other"),
+        "{out}"
+    );
     // No process is traced: nothing may be labelled as one.
     assert!(
         !out.contains("process") && !out.contains("long-lived"),

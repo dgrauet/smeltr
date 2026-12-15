@@ -178,7 +178,9 @@ fn legend(mem: &MemoryMap, palette: &Palette) -> Line<'static> {
     match mem.other_bytes {
         Some(other) => {
             spans.push(chip(palette.other()));
-            spans.push(Span::raw(format!("other {}", binary_bytes(other))));
+            // With nothing traced there is no "rest": it is the machine.
+            let label = if traced { "other" } else { "in use" };
+            spans.push(Span::raw(format!("{label} {}", binary_bytes(other))));
         }
         None => {
             spans.push(chip(palette.unknown()));
