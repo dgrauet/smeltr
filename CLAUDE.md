@@ -93,7 +93,11 @@ Project: Metal/MLX observability tool for macOS Apple Silicon.
   never from the machine the TUI happens to run on in replay. `FlowSet` decides which
   recording is shown; the ambient session is never one. The model pairs events (alloc/free,
   scheduled/completed), so a live pause must keep feeding it and freeze only what is drawn;
-  a lost completion ages out after 60 s. Figures inferred rather than
+  a lost completion ages out after 60 s. Disk and CPU figures are rates derived from
+  cumulative per-process counters (`ProcFootprint.disk_read_bytes`, `cpu_time_ns`): a
+  first sample is a baseline, a counter going backwards is a reused pid, and a session
+  without them is drawn as "not recorded", never as zero. Disk reads are physical — a
+  page-cached load shows none. The flow view is the TUI's default; `f` shows the panels. Figures inferred rather than
   measured (buffer roles) carry a `~`; memory nothing recorded tells us about is drawn
   as unknown, never as free.
 - **Display formatting**: `smeltr_core::fmt` owns `binary_bytes` (GiB/MiB/KiB,

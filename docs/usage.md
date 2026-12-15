@@ -99,7 +99,7 @@ smeltr daemon uninstall
 
 | Tool | When | What |
 |---|---|---|
-| `smeltr tui` | During or after a run | Live UI: event feed, timeline, queue depth, MLX memory; press `K` to toggle a rolling top-5 hot-kernels panel, `f` for the flow view (memory map, GPU occupancy, scopes) |
+| `smeltr tui` | During or after a run | Live UI: event feed, timeline, queue depth, MLX memory; opens on the flow view (memory map, disk, CPU and GPU activity, scopes); `f` switches to the classic panels (event feed, timeline, queue depth, MLX memory), where `K` toggles a rolling top-5 hot-kernels panel |
 | `smeltr sessions ls` | After | List sessions on disk |
 | `smeltr sessions show <id>` | After | Session metadata, then every event, one per line |
 | `smeltr memory <id> \| --last [--timeline]` | After | Per-scope memory, process footprint, MLX allocator; `--timeline` for per-bucket peaks and over-budget windows (`--bucket` seconds) |
@@ -122,30 +122,32 @@ with a progress bar.
 shows a persistent `daemon disconnected — reconnecting (attempt N)` banner until
 the connection is back.
 
-### TUI flow view — what is in memory, what the GPU is doing
+### TUI flow view — what is in memory, what the disk, CPU and GPU are doing
 
-Press `f` in either mode to replace the panels with the flow view; `f` again brings
-them back. The flow view and the Models view (`M`) replace each other. `/` leaves the flow view,
+The TUI opens on the flow view in both modes; `f` switches to the classic panels and
+back. On a terminal smaller than 60x15 the panels are shown instead, with a notice. The flow view and the Models view (`M`) replace each other. `/` leaves the flow view,
 since the filter prompt lives in the notices panel. In live mode `Space` freezes what is
 drawn while the flow model keeps up underneath, so resuming shows the present state. It follows one traced process — in live mode the most recently started
 `smeltr record`; when several recordings are kept, `n` follows the next one. When a
 recording ends, its final state stays on screen until another starts.
 
 ```
-flow · live · 88cdc564
-┌SSD — files opened──────┐┌Unified memory — 14.90 GiB / 32.00 GiB — 38 % of GPU budget──────┐
+flow · live · 88cdc564 · f: panels
+┌SSD — reading 1.21 GiB/s─┐┌Unified memory — 14.90 GiB / 32.00 GiB — 38 % of GPU budget──────┐
 │unet.safetensors 3.65 GiB││                                                   ▼            │
 │vae.safetensors  2.12 GiB││ long-lived │ working │small│process│ other │      free         │
 │                         ││■ long-lived~ 8.10 GiB  ■ working~ 2.00 GiB  ■ process …        │
 │                         ││        └─ 3.00 GiB reusable (MLX cache) ─┘                     │
-└─────────────────────────┘└────────────────────────────────────────────────────────────────┘
-┌GPU─────────────────────────────────────────────────────────────────────────────────────────┐
-│██████████████         62 % busy · 3 in flight · conv2d 41 %                                │
-└─────────────────────────────────────────────────────────────────────────────────────────────┘
+└read 4.02 GiB from disk──┘└────────────────────────────────────────────────────────────────┘
+┌CPU──────────────────────────────────────────┐┌GPU──────────────────────────────────────────┐
+│P ▇▆▅▃▂▁  E ▂▁▁▁   process 312 %             ││███████    62 % busy · 3 in flight · conv2d 41 %│
+└─────────────────────────────────────────────┘└─────────────────────────────────────────────┘
           -02:00            ▏                                                          now ▾
+disk         ▃██████▅
 memory    ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
                          ▂▄▆████████████████████████████████████████████████████████████████
 gpu                              ████████  █████████   ██████████████████████████████████████
+cpu          ▂▃▅▅▃▂▁▁▁▁▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂
 scopes        load───┤ denoise───────────────────────────────────────────────────────────────
 ▸ denoise · UNet · 14th pass · 3.00 GiB reusable in the MLX cache
 ```
@@ -166,14 +168,30 @@ scopes        load───┤ denoise──────────────
 - **`before attach`** appears when the TUI was started after the run: the device reports
   more memory than the buffers the TUI saw allocated, and the difference is drawn as its
   own block and counted in the totals.
+- **`not recorded`** in the CPU box, or across the disk and cpu lanes, means the session
+  was recorded by smeltr 0.32 or earlier, before these were sampled. It is not an idle
+  machine.
+- **With no recording running**, the live view shows the machine at rest — memory in
+  use and the cores — and waits for a `smeltr record`.
 - **`process X / RAM` in the title** (instead of a plain figure) means no system-wide
   sample exists: only the traced process is known.
-- **SSD — files opened** lists model files most recent first. MLX loads lazily, so this
-  is what was opened, not how much of it has reached memory. A file from the Hugging
+- **SSD** lists the model files opened, most recent first. MLX loads lazily, so this
+  is what was opened, not how much of it has reached memory. The title gives what the
+  traced process tree is reading from storage right now (`reading 1.21 GiB/s`, `idle`
+  under 1 MiB/s) and the bottom border what it has read since the recording started.
+  **These are physical reads**: a file already in the system's page cache loads without
+  touching the disk and shows no flow — reloading a model you used a minute ago reads
+  `idle`, and that is what happened. Compare the bottom figure with the file sizes to
+  tell a cold load from a cached one. A file from the Hugging
   Face cache shows its hash name for the instant before its real name arrives.
+- **CPU** — one glyph per logical core, performance cores (`P`) first, efficiency
+  cores (`E`) after, each showing that core's load over the last sample; then the CPU the
+  traced process tree is using, in percent of one core (`312 %` is a little over three
+  cores). The cores are the whole machine's: other programs show up there too.
 - **GPU** — the share of the last 5 s with a command buffer running, the command
   buffers in flight, and the kernel with the most GPU time.
-- **Lanes** — device memory against the GPU budget (dashed line), GPU occupancy, and
+- **Lanes** — disk reads (scaled to the busiest moment shown), device memory against
+  the GPU budget (dashed line), GPU occupancy, mean load of the machine's cores, and
   top-level scopes, over the last two minutes in live mode or the whole session in
   replay — there the lanes show the whole session, ahead of the `▾` cursor too, while
   the boxes and the step card show the scrub position. `▏` on the ruler is a mark.
