@@ -1421,7 +1421,10 @@ fn zoomed(zoom: i8, position: u64) -> FlowCtx<'static> {
     FlowCtx {
         mode_label: "replay",
         replay: Some((position, 60 * SEC)),
-        view: FlowView { zoom },
+        view: FlowView {
+            zoom,
+            ..FlowView::default()
+        },
         ..FlowCtx::default()
     }
 }
@@ -1471,7 +1474,10 @@ fn a_live_view_says_which_window_it_shows_when_not_the_default() {
     let set = FlowSet::rebuild(FollowMode::Live, None, &sample_session());
     let ui = UiState::default();
     let ctx = |zoom| FlowCtx {
-        view: FlowView { zoom },
+        view: FlowView {
+            zoom,
+            ..FlowView::default()
+        },
         ..ctx_live()
     };
     let header = |zoom| {
@@ -1559,12 +1565,13 @@ fn every_cell_of_the_memory_bar_belongs_to_one_region() {
         .collect();
     bar.sort_by_key(|r| r.x);
     assert!(bar.len() >= 3, "{bar:?}");
-    // The memory box is the right three quarters: 105 wide, 103 inside.
-    assert_eq!(bar[0].x, 36);
+    // The SSD box takes 35 columns, the link 4: the memory box is 101
+    // wide, 99 inside.
+    assert_eq!(bar[0].x, 40);
     for pair in bar.windows(2) {
         assert_eq!(pair[0].x + pair[0].width, pair[1].x, "{bar:?}");
     }
-    assert_eq!(bar.iter().map(|r| r.width).sum::<u16>(), 103);
+    assert_eq!(bar.iter().map(|r| r.width).sum::<u16>(), 99);
     assert!(bar
         .iter()
         .all(|r| r.y == bar[0].y && r.height == bar[0].height));
@@ -1717,4 +1724,131 @@ fn a_selection_that_is_gone_says_so() {
         detail(&set, &Target::Region(Region::BeforeAttach)),
         "▸ before attach · 0 B · allocated before the TUI was watching"
     );
+}
+
+// ---- step 3: links ---------------------------------------------------------
+
+fn at_phase(phase: u32) -> FlowCtx<'static> {
+    FlowCtx {
+        view: FlowView {
+            phase,
+            ..FlowView::default()
+        },
+        ..ctx_live()
+    }
+}
+
+/// The cells that differ between two frames.
+fn changed(a: &Buffer, b: &Buffer) -> Vec<(u16, u16)> {
+    let area = a.area;
+    let mut out = vec![];
+    for y in 0..area.height {
+        for x in 0..area.width {
+            if a[(x, y)] != b[(x, y)] {
+                out.push((x, y));
+            }
+        }
+    }
+    out
+}
+
+/// A process that read `mib` MiB over the last two seconds; now is 3.5 s.
+fn reading(mib: u64) -> Vec<Event> {
+    vec![
+        started(0, S, Some(100)),
+        footprint_io(SEC, 100, 0, 0),
+        footprint_io(3 * SEC, 100, mib * MIB, 0),
+        mark(3 * SEC + SEC / 2, "now"),
+    ]
+}
+
+#[test]
+fn the_disk_link_moves_only_while_bytes_flow() {
+    let live = |events: &[Event]| FlowSet::rebuild(FollowMode::Live, None, events);
+    let ui = UiState::default();
+    let frame = |set: &FlowSet, phase| flow(120, 30, set, &ui, at_phase(phase)).1;
+    // 120 columns: the SSD box takes 30, the link the next four, on the
+    // middle row of the bar.
+    let link = |buf: &Buffer| -> String { (30..34).map(|x| buf[(x, 4)].symbol()).collect() };
+
+    let set = live(&reading(800));
+    let frames: Vec<Buffer> = (0..5).map(|p| frame(&set, p)).collect();
+    assert_eq!(
+        frames.iter().map(link).collect::<Vec<_>>(),
+        ["▸···", "·▸··", "··▸·", "···▸", "▸···"]
+    );
+    // Nothing else on screen moves with the phase.
+    let moved = changed(&frames[0], &frames[1]);
+    assert!(!moved.is_empty() && moved.iter().all(|(x, y)| (30..34).contains(x) && *y == 4));
+
+    // Under the floor, with no counter at all, or once the recording has
+    // ended: no link, and the phase changes nothing.
+    let mut ended_events = reading(800);
+    ended_events.push(ended(3 * SEC + SEC / 2 + 1, S));
+    for events in [
+        reading(1),
+        vec![started(0, S, Some(100)), mark(SEC, "now")],
+        ended_events,
+    ] {
+        let set = live(&events);
+        let (a, b) = (frame(&set, 0), frame(&set, 1));
+        assert_eq!(link(&a), "    ", "{}", dump(&a));
+        assert!(changed(&a, &b).is_empty());
+    }
+}
+
+#[test]
+fn the_gpu_link_pulses_only_with_buffers_in_flight() {
+    let ui = UiState::default();
+    let busy = FlowSet::rebuild(
+        FollowMode::Live,
+        None,
+        &[
+            started(0, S, Some(100)),
+            committed(SEC, 1),
+            scheduled(SEC + 1, 1),
+            mark(2 * SEC, "now"),
+        ],
+    );
+    let frame = |set: &FlowSet, phase| flow(120, 30, set, &ui, at_phase(phase)).1;
+    // The GPU box is the right half, under the memory box: its top border
+    // is row 9, and the link follows its title.
+    let cells = |buf: &Buffer| -> Vec<(String, Color)> {
+        (65..68)
+            .map(|x| (buf[(x, 9)].symbol().to_string(), buf[(x, 9)].fg))
+            .collect()
+    };
+    let bright = |buf: &Buffer| -> Vec<usize> {
+        cells(buf)
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, fg))| *fg == tc().gpu())
+            .map(|(i, _)| i)
+            .collect()
+    };
+    for phase in 0..4u32 {
+        let buf = frame(&busy, phase);
+        assert!(cells(&buf).iter().all(|(s, _)| s == "↓"), "{}", dump(&buf));
+        assert_eq!(bright(&buf), [phase as usize % 3]);
+    }
+    let moved = changed(&frame(&busy, 0), &frame(&busy, 1));
+    assert!(
+        moved.iter().all(|(x, y)| (65..68).contains(x) && *y == 9),
+        "{moved:?}"
+    );
+
+    let idle = FlowSet::rebuild(
+        FollowMode::Live,
+        None,
+        &[
+            started(0, S, Some(100)),
+            committed(SEC, 1),
+            scheduled(SEC + 1, 1),
+            completed(SEC + 5, 1),
+            mark(2 * SEC, "now"),
+        ],
+    );
+    let (a, b) = (frame(&idle, 0), frame(&idle, 1));
+    assert!(cells(&a).iter().all(|(s, _)| s == "─"), "{}", dump(&a));
+    assert!(changed(&a, &b).is_empty());
 }

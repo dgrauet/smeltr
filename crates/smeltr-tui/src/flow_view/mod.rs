@@ -39,6 +39,8 @@ const GPU_BOX_ROWS: u16 = 3;
 /// bytecode caches read a few kilobytes now and then. Under it the SSD box
 /// reads "idle" and the disk lane stays empty.
 pub(crate) const DISK_FLOOR_BYTES_PER_S: u64 = 1 << 20;
+/// Columns between the SSD box and the memory box, where the disk link is.
+const LINK_COLS: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowLayout {
@@ -64,6 +66,9 @@ pub fn layout_for(width: u16, height: u16) -> FlowLayout {
 pub struct FlowView {
     /// 0 is the default span of the lanes; positive is closer.
     pub zoom: i8,
+    /// Steps the animation has run; the links are drawn from it, so a
+    /// frame is a function of the recording and of this.
+    pub phase: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -338,9 +343,9 @@ pub fn render_flow(
         memory_bar::render_memory_with(
             frame,
             Rect::new(
-                area.x + files_width,
+                area.x + files_width + LINK_COLS,
                 y,
-                area.width - files_width,
+                area.width - files_width - LINK_COLS,
                 MEMORY_BOX_ROWS,
             ),
             &memory,
@@ -349,6 +354,21 @@ pub fn render_flow(
             ctx.selected,
             &mut hits,
         );
+        // A link moves only while something measured flows on it, and
+        // nothing flows from a recording that has ended.
+        let live = !set.followed_ended();
+        let reading = model
+            .disk()
+            .read_bytes_per_s
+            .is_some_and(|rate| rate >= DISK_FLOOR_BYTES_PER_S);
+        if live && reading {
+            lanes::render_disk_link(
+                frame,
+                Rect::new(area.x + files_width, y + 3, LINK_COLS, 1),
+                ctx.view.phase,
+                palette,
+            );
+        }
         y += MEMORY_BOX_ROWS;
         let cpu_width = area.width / 2;
         render_cpu(
@@ -365,6 +385,14 @@ pub fn render_flow(
             top_kernel(ui),
             palette,
         );
+        if live && model.gpu().in_flight > 0 {
+            lanes::render_gpu_link(
+                frame,
+                Rect::new(area.x + cpu_width, y, area.width - cpu_width, 1),
+                ctx.view.phase,
+                palette,
+            );
+        }
         y += GPU_BOX_ROWS;
     }
     let step_row = area.y + area.height - 1;

@@ -52,6 +52,8 @@ pub struct App {
     /// What the terminal was last told: the event loop brings it in line
     /// with `wants_mouse`.
     capture_active: bool,
+    /// Time the animation has run, in microseconds.
+    animation_us: u64,
     /// Replay: a model of the whole session, so the lanes show what lies
     /// ahead of the scrub position.
     pub flow_whole: Option<FlowSet>,
@@ -89,6 +91,7 @@ impl App {
             flow_selected: None,
             mouse_captured: true,
             capture_active: false,
+            animation_us: 0,
             flow_whole: None,
             flow_frozen: None,
             follow_mode,
@@ -224,7 +227,10 @@ impl App {
         let frame_period = Duration::from_millis(33);
         let mut last_draw = Instant::now() - frame_period;
         let mut last_tick = Instant::now();
+        let mut last_animation = Instant::now();
         loop {
+            self.advance_animation(last_animation.elapsed());
+            last_animation = Instant::now();
             if self.quit_requested {
                 return Ok(());
             }
@@ -325,6 +331,18 @@ impl App {
             crate::flow_view::LIVE_ZOOM
         };
         self.flow_view.zoom = self.flow_view.zoom.saturating_add(steps).clamp(min, max);
+    }
+
+    /// Moves the flow view's animation on by `dt`: one step every 125 ms.
+    /// Not while paused, nor once a replay has reached its end — what is
+    /// drawn is frozen then, movement included.
+    pub fn advance_animation(&mut self, dt: Duration) {
+        if self.paused || self.scrub.as_ref().is_some_and(|s| s.at_end()) {
+            return;
+        }
+        let dt = u64::try_from(dt.as_micros()).unwrap_or(u64::MAX);
+        self.animation_us = self.animation_us.saturating_add(dt);
+        self.flow_view.phase = (self.animation_us / 125_000) as u32;
     }
 
     /// Whether the terminal should send mouse events: only the flow view
@@ -794,6 +812,29 @@ mod tests {
         // own text selection.
         app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
         assert!(!app.wants_mouse());
+    }
+
+    #[test]
+    fn the_animation_advances_with_time_and_stops_on_pause() {
+        let mut app = App::new("live");
+        app.advance_animation(Duration::from_millis(100));
+        assert_eq!(app.flow_view.phase, 0);
+        app.advance_animation(Duration::from_millis(100));
+        assert_eq!(app.flow_view.phase, 1, "one step every 125 ms");
+        app.advance_animation(Duration::from_secs(1));
+        assert_eq!(app.flow_view.phase, 9);
+        // A pause freezes what is drawn, movement included.
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        app.advance_animation(Duration::from_secs(1));
+        assert_eq!(app.flow_view.phase, 9);
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        app.advance_animation(Duration::from_millis(125));
+        assert_eq!(app.flow_view.phase, 10);
+        // A replay that reached its end has nothing left to move.
+        let mut app = replay_app();
+        app.handle_key(KeyCode::End, KeyModifiers::NONE);
+        app.advance_animation(Duration::from_secs(1));
+        assert_eq!(app.flow_view.phase, 0);
     }
 
     #[test]

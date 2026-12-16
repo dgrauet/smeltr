@@ -338,6 +338,41 @@ pub(super) fn render_lanes(
     }
 }
 
+/// Bytes on their way from storage to memory: one arrow crossing the gap
+/// between the two boxes.
+pub(super) fn render_disk_link(frame: &mut Frame, area: Rect, phase: u32, palette: &Palette) {
+    let buf = frame.buffer_mut();
+    let at = (phase % u32::from(area.width.max(1))) as u16;
+    for i in 0..area.width {
+        let (symbol, color) = if i == at {
+            ("▸", palette.disk())
+        } else {
+            ("·", palette.dim())
+        };
+        put(buf, area.x + i, area.y, symbol, Style::default().fg(color));
+    }
+}
+
+/// Work on its way to the GPU: three marks after the box's title, on its
+/// top border under the memory box, lit in turn.
+pub(super) fn render_gpu_link(frame: &mut Frame, border: Rect, phase: u32, palette: &Palette) {
+    const AFTER_TITLE: u16 = 5; // corner, "GPU", one border cell
+    const MARKS: u16 = 3;
+    if border.width < AFTER_TITLE + MARKS + 1 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    for i in 0..MARKS {
+        let color = if u32::from(i) == phase % u32::from(MARKS) {
+            palette.gpu()
+        } else {
+            palette.dim()
+        };
+        let x = border.x + AFTER_TITLE + i;
+        put(buf, x, border.y, "↓", Style::default().fg(color));
+    }
+}
+
 /// The GPU right now: a bar for the share of the last 5 s spent working,
 /// what is in flight, and the kernel taking the most GPU time.
 pub(super) fn render_gpu(
