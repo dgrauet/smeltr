@@ -52,6 +52,8 @@ pub struct StepCard {
     /// before the GPU runs what they built, so a program is often between
     /// two scopes.
     pub last_closed: Option<String>,
+    /// When the scope named in `scope` was entered.
+    pub scope_since_ns: Option<u64>,
 }
 
 /// A model file the program opened. MLX loads lazily: this marks the file
@@ -339,6 +341,7 @@ impl Scopes {
             child: child.map(|(name, _)| name.clone()),
             child_occurrence: child.map(|(_, occurrence)| *occurrence),
             last_closed: self.last_closed.clone(),
+            scope_since_ns: scope.map(|s| s.start_ns),
         }
     }
 

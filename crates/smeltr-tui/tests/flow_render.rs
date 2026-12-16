@@ -584,7 +584,8 @@ fn full_layout_shows_every_part_for_a_replayed_recording() {
         "scopes",
         "load",
         "denoise",
-        "▸ denoise · UNet · 3rd pass",
+        "▸ denoise · ",
+        " · UNet · 3rd pass",
         "3.00 GiB reusable in the MLX cache",
     ] {
         assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
@@ -863,6 +864,91 @@ fn between_scopes_the_step_card_names_the_last_one() {
         "{}",
         dump(&buf)
     );
+}
+
+fn step_row(buffer: &Buffer) -> String {
+    dump(buffer)
+        .lines()
+        .rfind(|l| l.starts_with('▸'))
+        .unwrap()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn the_step_card_says_how_long_the_scope_has_run() {
+    let events = vec![entered(10 * SEC, 1, None, "denoise"), mark(22 * SEC, "now")];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
+    assert_eq!(step_row(&buf), "▸ denoise · 12 s");
+    // Past a minute it reads as a clock.
+    let events = vec![
+        entered(10 * SEC, 1, None, "denoise"),
+        mark(135 * SEC, "now"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(80, 20, &set, &UiState::default(), ctx_replay());
+    assert_eq!(step_row(&buf), "▸ denoise · 02:05");
+}
+
+fn ui_with_kernels() -> UiState {
+    use smeltr_core::event::{OpSample, Payload, Source};
+    let op = |name: &str, gpu_ns: u64| OpSample {
+        name: name.into(),
+        symbol: None,
+        gpu_ns,
+        count: 1,
+        apportioned_ns: None,
+    };
+    UiState::rebuild(&[ev(
+        SEC,
+        S,
+        Source::MetalHook,
+        Some(100),
+        Payload::MetalCbOps {
+            cb_id: 203,
+            ops: vec![op("conv2d", 750), op("matmul", 250)],
+        },
+    )])
+}
+
+#[test]
+fn the_step_card_names_the_top_kernel() {
+    // The lanes-only layout has no GPU box: the card is where it shows.
+    let events = vec![entered(10 * SEC, 1, None, "denoise"), mark(22 * SEC, "now")];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let (_, buf) = flow(80, 20, &set, &ui_with_kernels(), ctx_replay());
+    assert_eq!(
+        step_row(&buf),
+        "▸ denoise · 12 s · 75 % of GPU time in conv2d"
+    );
+}
+
+#[test]
+fn the_step_card_drops_its_tail_before_its_head() {
+    let mut events = vec![
+        entered(10 * SEC, 1, None, "denoise"),
+        entered(11 * SEC, 2, Some(1), "UNet"),
+        mark(22 * SEC, "now"),
+    ];
+    events.push(alloc(5 * SEC, 9, 2 * GIB));
+    events.push(mlx_poll(22 * SEC, 4 * GIB, GIB));
+    events.sort_by_key(|e| e.ts_mono_ns);
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let ui = ui_with_kernels();
+    let wide = step_row(&flow(120, 20, &set, &ui, ctx_replay()).1);
+    assert_eq!(
+        wide,
+        "▸ denoise · 12 s · UNet · 1st pass · 75 % of GPU time in conv2d · 1.00 GiB reusable in the MLX cache"
+    );
+    // Whole parts go, last first; nothing is cut mid-word.
+    let narrow = step_row(&flow(70, 20, &set, &ui, ctx_replay()).1);
+    assert_eq!(
+        narrow,
+        "▸ denoise · 12 s · UNet · 1st pass · 75 % of GPU time in conv2d"
+    );
+    let narrower = step_row(&flow(60, 20, &set, &ui, ctx_replay()).1);
+    assert_eq!(narrower, "▸ denoise · 12 s · UNet · 1st pass");
 }
 
 #[test]

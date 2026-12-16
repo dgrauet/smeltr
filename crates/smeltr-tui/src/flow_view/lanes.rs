@@ -351,30 +351,55 @@ pub(super) fn render_gpu(
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
-/// One line: the scope the program is in, its current child and which pass
-/// of it this is, and how much memory MLX could reuse.
-pub(super) fn step_line(step: &StepCard, cache_bytes: Option<u64>, width: usize) -> String {
-    let mut line = match &step.scope {
-        None => match &step.last_closed {
+/// A duration as the step card says it: seconds under a minute, then a
+/// clock.
+fn elapsed(ns: u64) -> String {
+    let secs = ns / 1_000_000_000;
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        crate::render::mmss(ns)
+    }
+}
+
+/// One line: the scope the program is in and for how long, its current
+/// child and which pass of it this is, where the GPU time goes, and how
+/// much memory MLX could reuse. Parts that do not fit are dropped whole,
+/// last first; only the head is ever cut.
+pub(super) fn step_line(
+    step: &StepCard,
+    now_ns: u64,
+    top_kernel: Option<&(String, u64)>,
+    cache_bytes: Option<u64>,
+    width: usize,
+) -> String {
+    let mut parts = Vec::new();
+    match &step.scope {
+        None => parts.push(match &step.last_closed {
             Some(last) => format!("▸ no scope open · last: {last}"),
             None => "▸ no scope open".to_string(),
-        },
+        }),
         Some(scope) => {
-            let mut line = format!("▸ {scope}");
+            parts.push(format!("▸ {scope}"));
+            if let Some(since) = step.scope_since_ns {
+                parts.push(elapsed(now_ns.saturating_sub(since)));
+            }
             if let Some(child) = &step.child {
-                line.push_str(&format!(" · {child}"));
+                parts.push(child.clone());
                 if let Some(n) = step.child_occurrence {
-                    line.push_str(&format!(" · {} pass", ordinal(n)));
+                    parts.push(format!("{} pass", ordinal(n)));
                 }
             }
-            line
         }
-    };
-    if let Some(cache) = cache_bytes.filter(|c| *c > 0) {
-        line.push_str(&format!(
-            " · {} reusable in the MLX cache",
-            binary_bytes(cache)
-        ));
     }
-    truncate(&line, width)
+    if let Some((name, percent)) = top_kernel {
+        parts.push(format!("{percent} % of GPU time in {name}"));
+    }
+    if let Some(cache) = cache_bytes.filter(|c| *c > 0) {
+        parts.push(format!("{} reusable in the MLX cache", binary_bytes(cache)));
+    }
+    while parts.len() > 1 && parts.join(" · ").chars().count() > width {
+        parts.pop();
+    }
+    truncate(&parts.join(" · "), width)
 }

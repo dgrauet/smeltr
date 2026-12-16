@@ -34,6 +34,9 @@ pub struct App {
     pub flow: FlowSet,
     /// Whether the flow view replaces the classic panels (`f`).
     pub show_flow: bool,
+    /// Whether the flow view was shown before a key left it for the models
+    /// view or the filter prompt: where leaving those returns to.
+    came_from_flow: bool,
     /// Replay: a model of the whole session, so the lanes show what lies
     /// ahead of the scrub position.
     pub flow_whole: Option<FlowSet>,
@@ -65,6 +68,7 @@ impl App {
             scrub: None,
             flow: FlowSet::new(follow_mode, None),
             show_flow: true,
+            came_from_flow: false,
             flow_whole: None,
             flow_frozen: None,
             follow_mode,
@@ -265,7 +269,10 @@ impl App {
                     let q = self.filtering.take().unwrap_or_default();
                     self.filter = if q.is_empty() { None } else { Some(q) };
                 }
-                KeyCode::Esc => self.filtering = None,
+                KeyCode::Esc => {
+                    self.filtering = None;
+                    self.show_flow = self.came_from_flow;
+                }
                 _ => {}
             }
             return;
@@ -291,6 +298,7 @@ impl App {
             // view so that what is typed can be seen.
             KeyCode::Char('/') => {
                 self.filtering = Some(String::new());
+                self.came_from_flow = self.show_flow;
                 self.show_flow = false;
             }
             KeyCode::Tab => self.focus = self.focus.next(),
@@ -299,9 +307,10 @@ impl App {
                 let live = self.scrub.is_none();
                 self.flow_frozen = (self.paused && live).then(|| self.flow.clone());
             }
-            // Clears the classic panels' counters. A model of paired events
-            // cannot restart mid-run: the flow models are left alone.
-            KeyCode::Char('r') => self.state = UiState::default(),
+            // Clears the classic panels' counters, from the panels only: a
+            // model of paired events cannot restart mid-run, so in the flow
+            // view the key would wipe figures the user is not looking at.
+            KeyCode::Char('r') if !self.show_flow => self.state = UiState::default(),
             // The flow view and the models view both take the whole area
             // under the header: asking for one leaves the other.
             KeyCode::Char('f') => {
@@ -325,7 +334,12 @@ impl App {
             }
             KeyCode::Char('M') => {
                 self.show_models = !self.show_models;
-                self.show_flow &= !self.show_models;
+                if self.show_models {
+                    self.came_from_flow = self.show_flow;
+                    self.show_flow = false;
+                } else {
+                    self.show_flow = self.came_from_flow;
+                }
             }
             _ => {}
         }
@@ -431,6 +445,51 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_models_view_returns_to_the_view_it_came_from() {
+        let key = |app: &mut App, c| app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        let mut app = App::new("live");
+        key(&mut app, 'M');
+        key(&mut app, 'M');
+        assert!((app.show_models, app.show_flow) == (false, true));
+        key(&mut app, 'f'); // now on the panels
+        key(&mut app, 'M');
+        key(&mut app, 'M');
+        assert!((app.show_models, app.show_flow) == (false, false));
+    }
+
+    #[test]
+    fn a_cancelled_filter_returns_to_the_flow_view_and_an_applied_one_stays() {
+        // The filter acts on the notices panel: applying it stays there to
+        // show its effect, giving up goes back to where the user was.
+        let mut app = App::new("live");
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.show_flow && !app.quit_requested);
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.show_flow);
+        assert_eq!(app.filter.as_deref(), Some("x"));
+        // From the panels, cancelling stays on the panels.
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.show_flow);
+    }
+
+    #[test]
+    fn r_in_the_flow_view_leaves_the_panel_counters_alone() {
+        let mut app = App::new("live");
+        app.ingest_live(&mk_mark_event(1, "a"));
+        let before = app.state.events_total;
+        assert!(before > 0);
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(app.state.events_total, before);
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(app.state.events_total, 0);
+    }
+
+    #[test]
     fn f_typed_into_the_filter_is_text_not_a_toggle() {
         let mut app = App::new("live");
         app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
@@ -478,6 +537,7 @@ mod tests {
         assert_eq!(scale(&app), Some(32 * GIB));
         // `r` clears the classic panels' counters; a model of paired
         // events cannot restart mid-run and is left alone.
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE); // to the panels
         app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
         assert_eq!(app.state.events_total, 0);
         assert_eq!(scale(&app), Some(32 * GIB));
@@ -772,6 +832,7 @@ mod tests {
             },
         });
         assert_eq!(app.state.events_total, 1);
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE); // to the panels
         app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
         assert_eq!(app.state.events_total, 0);
     }

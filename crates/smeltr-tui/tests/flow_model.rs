@@ -379,6 +379,7 @@ fn step_card_names_the_scope_and_counts_repeated_children() {
             child: None,
             child_occurrence: None,
             last_closed: None,
+            scope_since_ns: Some(1),
         }
     );
     for (i, call) in [201u64, 202, 203].iter().enumerate() {
@@ -394,6 +395,7 @@ fn step_card_names_the_scope_and_counts_repeated_children() {
             child: Some("UNet".into()),
             child_occurrence: Some(3),
             last_closed: None,
+            scope_since_ns: Some(1),
         }
     );
     m.ingest(&returned(40, 203));
@@ -441,6 +443,7 @@ fn children_are_counted_per_name_and_grandchildren_are_not_children() {
             child: Some("UNet".into()),
             child_occurrence: Some(1),
             last_closed: None,
+            scope_since_ns: Some(1),
         }
     );
 }
@@ -1056,4 +1059,18 @@ fn a_session_with_no_traced_process_is_told_apart() {
     let mut hooked = FlowModel::new(None);
     hooked.ingest(&alloc(SEC, 1, MIB));
     assert!(hooked.traced());
+}
+
+// ---- step 3: the step card ------------------------------------------------
+
+#[test]
+fn the_step_card_says_since_when_the_scope_has_run() {
+    let mut m = FlowModel::new(None);
+    m.ingest(&entered(10 * SEC, 100, None, "denoise"));
+    m.ingest(&entered(12 * SEC, 201, Some(100), "UNet"));
+    m.ingest(&mark(22 * SEC, "later"));
+    assert_eq!(m.step().scope_since_ns, Some(10 * SEC));
+    m.ingest(&returned(23 * SEC, 201));
+    m.ingest(&returned(24 * SEC, 100));
+    assert_eq!(m.step().scope_since_ns, None);
 }

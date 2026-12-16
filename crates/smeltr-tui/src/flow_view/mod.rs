@@ -294,7 +294,13 @@ pub fn render_flow(
             width,
         )
     } else {
-        lanes::step_line(&model.step(), memory.cache_bytes, width)
+        lanes::step_line(
+            &model.step(),
+            model.now_ns(),
+            top_kernel(ui).as_ref(),
+            memory.cache_bytes,
+            width,
+        )
     };
     frame.render_widget(Paragraph::new(step), row(step_row, 1));
     true
