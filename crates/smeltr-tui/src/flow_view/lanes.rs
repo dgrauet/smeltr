@@ -1,11 +1,12 @@
 //! The timeline under the map: memory, GPU occupancy and scopes over one
 //! time range, plus the GPU box and the step card.
 
+use super::hits::{Pick, Target};
 use super::palette::Palette;
 use crate::flow::{FlowModel, GpuNow, StepCard};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -26,6 +27,9 @@ pub(super) struct TimeRange {
     pub start_label: String,
     /// Shown next to the cursor.
     pub cursor_label: String,
+    /// Shown at the right edge when the range ends before the session
+    /// does, if the cursor leaves it room.
+    pub end_label: Option<String>,
 }
 
 impl TimeRange {
@@ -162,10 +166,18 @@ pub(super) fn render_lanes(
     whole: Option<&FlowModel>,
     range: &TimeRange,
     palette: &Palette,
+    pick: Pick<'_>,
 ) {
+    let Pick { selected, hits } = pick;
     let Some(rows) = rows(area) else {
         return;
     };
+    hits.lanes = Some(Rect::new(
+        rows.memory.x,
+        area.y,
+        rows.memory.width,
+        area.height,
+    ));
     let width = rows.memory.width;
     // In replay the lanes come from the whole session, so the timeline
     // shows what lies ahead of the cursor.
@@ -184,6 +196,13 @@ pub(super) fn render_lanes(
         put(buf, x, rows.ruler, "▏", Style::default().fg(palette.mark()));
     }
     let label_len = range.cursor_label.chars().count() as u16;
+    if let Some(end) = &range.end_label {
+        let len = end.chars().count() as u16;
+        // Clear of the cursor and of its label, whichever side that is on.
+        if width > len && width - len > cursor + label_len + 3 {
+            put(buf, rows.memory.x + width - len, rows.ruler, end, dim);
+        }
+    }
     if label_len > 0 && cursor > label_len {
         let x = rows.memory.x + cursor - label_len - 1;
         put(buf, x, rows.ruler, &range.cursor_label, dim);
@@ -279,9 +298,28 @@ pub(super) fn render_lanes(
         .collect();
     for (i, scope) in lanes.scopes.iter().enumerate() {
         let (first, last) = spans[i];
-        let style = Style::default().fg(palette.scope(i));
         let x = rows.memory.x + first;
         let cells = usize::from(last - first) + 1;
+        let target = Target::Scope {
+            name: scope.name.clone(),
+            start_ns: scope.start_ns,
+        };
+        let mut style = Style::default().fg(palette.scope(i));
+        if selected == Some(&target) {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        // One target per cell: a later scope takes over from where it
+        // starts, since it is the one drawn there.
+        if let Some((prev, Target::Scope { .. })) = hits.targets.last_mut() {
+            if prev.y == rows.scopes && prev.x + prev.width > x {
+                prev.width = x.saturating_sub(prev.x);
+                if prev.width == 0 {
+                    hits.targets.pop();
+                }
+            }
+        }
+        hits.targets
+            .push((Rect::new(x, rows.scopes, cells as u16, 1), target));
         if scope.end_ns.is_none() {
             let name = truncate(&scope.name, cells);
             let rule = "─".repeat(cells - name.chars().count());
@@ -307,6 +345,50 @@ pub(super) fn render_lanes(
             let rule = "─".repeat(inside - name.chars().count());
             put(buf, x, rows.scopes, &format!("{name}{rule}┤"), style);
         }
+    }
+}
+
+/// The GPU's share of the last 5 s spent working and what is in flight.
+pub(super) fn gpu_status(gpu: &GpuNow) -> String {
+    format!(
+        "{} % busy · {} in flight",
+        (u32::from(gpu.busy_permille_5s) + 5) / 10,
+        gpu.in_flight
+    )
+}
+
+/// Bytes on their way from storage to memory: one arrow crossing the gap
+/// between the two boxes.
+pub(super) fn render_disk_link(frame: &mut Frame, area: Rect, phase: u32, palette: &Palette) {
+    let buf = frame.buffer_mut();
+    let at = (phase % u32::from(area.width.max(1))) as u16;
+    for i in 0..area.width {
+        let (symbol, color) = if i == at {
+            ("▸", palette.disk())
+        } else {
+            ("·", palette.dim())
+        };
+        put(buf, area.x + i, area.y, symbol, Style::default().fg(color));
+    }
+}
+
+/// Work on its way to the GPU: three marks after the box's title, on its
+/// top border under the memory box, lit in turn.
+pub(super) fn render_gpu_link(frame: &mut Frame, border: Rect, phase: u32, palette: &Palette) {
+    const AFTER_TITLE: u16 = 5; // corner, "GPU", one border cell
+    const MARKS: u16 = 3;
+    if border.width < AFTER_TITLE + MARKS + 1 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    for i in 0..MARKS {
+        let color = if u32::from(i) == phase % u32::from(MARKS) {
+            palette.gpu()
+        } else {
+            palette.dim()
+        };
+        let x = border.x + AFTER_TITLE + i;
+        put(buf, x, border.y, "↓", Style::default().fg(color));
     }
 }
 
@@ -336,11 +418,7 @@ pub(super) fn render_gpu(
             " ".repeat(usize::from(bar) - filled as usize),
             Style::default().bg(palette.free()),
         ),
-        Span::raw(format!(
-            " {} % busy · {} in flight",
-            (u32::from(gpu.busy_permille_5s) + 5) / 10,
-            gpu.in_flight
-        )),
+        Span::raw(format!(" {}", gpu_status(gpu))),
     ];
     if let Some((name, percent)) = top_kernel {
         spans.push(Span::styled(
@@ -351,30 +429,55 @@ pub(super) fn render_gpu(
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
-/// One line: the scope the program is in, its current child and which pass
-/// of it this is, and how much memory MLX could reuse.
-pub(super) fn step_line(step: &StepCard, cache_bytes: Option<u64>, width: usize) -> String {
-    let mut line = match &step.scope {
-        None => match &step.last_closed {
+/// A duration as the step card says it: seconds under a minute, then a
+/// clock.
+pub(super) fn elapsed(ns: u64) -> String {
+    let secs = ns / 1_000_000_000;
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        crate::render::mmss(ns)
+    }
+}
+
+/// One line: the scope the program is in and for how long, its current
+/// child and which pass of it this is, where the GPU time goes, and how
+/// much memory MLX could reuse. Parts that do not fit are dropped whole,
+/// last first; only the head is ever cut.
+pub(super) fn step_line(
+    step: &StepCard,
+    now_ns: u64,
+    top_kernel: Option<&(String, u64)>,
+    cache_bytes: Option<u64>,
+    width: usize,
+) -> String {
+    let mut parts = Vec::new();
+    match &step.scope {
+        None => parts.push(match &step.last_closed {
             Some(last) => format!("▸ no scope open · last: {last}"),
             None => "▸ no scope open".to_string(),
-        },
+        }),
         Some(scope) => {
-            let mut line = format!("▸ {scope}");
+            parts.push(format!("▸ {scope}"));
+            if let Some(since) = step.scope_since_ns {
+                parts.push(elapsed(now_ns.saturating_sub(since)));
+            }
             if let Some(child) = &step.child {
-                line.push_str(&format!(" · {child}"));
+                parts.push(child.clone());
                 if let Some(n) = step.child_occurrence {
-                    line.push_str(&format!(" · {} pass", ordinal(n)));
+                    parts.push(format!("{} pass", ordinal(n)));
                 }
             }
-            line
         }
-    };
-    if let Some(cache) = cache_bytes.filter(|c| *c > 0) {
-        line.push_str(&format!(
-            " · {} reusable in the MLX cache",
-            binary_bytes(cache)
-        ));
     }
-    truncate(&line, width)
+    if let Some((name, percent)) = top_kernel {
+        parts.push(format!("{percent} % of GPU time in {name}"));
+    }
+    if let Some(cache) = cache_bytes.filter(|c| *c > 0) {
+        parts.push(format!("{} reusable in the MLX cache", binary_bytes(cache)));
+    }
+    while parts.len() > 1 && parts.join(" · ").chars().count() > width {
+        parts.pop();
+    }
+    truncate(&parts.join(" · "), width)
 }

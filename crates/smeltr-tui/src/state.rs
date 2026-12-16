@@ -386,7 +386,9 @@ impl UiState {
             .into_iter()
             .map(|(k, (gpu, cnt))| (k.to_string(), gpu, cnt))
             .collect();
-        v.sort_by_key(|(_, gpu, _)| std::cmp::Reverse(*gpu));
+        // Ties go by name: the map's order changes from call to call, and
+        // equal kernels would swap places on every frame.
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         v.truncate(n);
         v
     }
@@ -635,6 +637,25 @@ mod tests {
         assert_eq!(top[1].0, "K_a");
         assert_eq!(top[1].1, 150);
         assert_eq!(top[1].2, 2);
+    }
+
+    #[test]
+    fn kernels_with_equal_gpu_time_keep_one_order() {
+        // Seen on a real run: two kernels at exactly 50 % each swapped
+        // places from one frame to the next.
+        let mut s = UiState::default();
+        for name in ["K_b", "K_d", "K_a", "K_c"] {
+            s.hot_kernels.push_back(HotKernelSample {
+                ts_mono_ns: 1,
+                name: name.into(),
+                gpu_ns: 1000,
+                count: 1,
+            });
+        }
+        for _ in 0..50 {
+            let names: Vec<String> = s.top_hot_kernels(4).into_iter().map(|k| k.0).collect();
+            assert_eq!(names, ["K_a", "K_b", "K_c", "K_d"]);
+        }
     }
 
     #[test]

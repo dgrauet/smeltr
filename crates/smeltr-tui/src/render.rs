@@ -71,6 +71,8 @@ pub struct FlowOverlay<'a> {
     /// Replay: a model of the whole session, for the lanes.
     pub whole: Option<&'a crate::flow::FlowSet>,
     pub palette: &'a crate::flow_view::Palette,
+    pub view: crate::flow_view::FlowView,
+    pub selected: Option<&'a crate::flow_view::Target>,
 }
 
 /// Shown when the flow view was asked for and does not fit under the
@@ -121,6 +123,17 @@ pub fn format_gauge(g: ReplayGauge) -> String {
 }
 
 pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: RenderOverlay) {
+    let _ = render_with_hits(frame, state, ctx, overlay);
+}
+
+/// `render`, returning what the flow view drew where; `None` when it was
+/// not the flow view that was drawn.
+pub fn render_with_hits(
+    frame: &mut Frame,
+    state: &UiState,
+    ctx: RenderCtx,
+    overlay: RenderOverlay,
+) -> Option<crate::flow_view::Hits> {
     let area = frame.area();
 
     // The flow view takes everything under the header, like the models
@@ -135,8 +148,12 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
             mode_label: ctx.mode_label,
             replay: overlay.replay.map(|g| (g.position_ns, g.duration_ns)),
             whole: flow.whole,
+            view: flow.view,
+            selected: flow.selected,
         };
-        if crate::flow_view::render_flow(frame, outer[1], flow.set, state, flow_ctx, flow.palette) {
+        let hits =
+            crate::flow_view::render_flow(frame, outer[1], flow.set, state, flow_ctx, flow.palette);
+        if hits.is_some() {
             render_timeline(
                 frame,
                 outer[0],
@@ -147,7 +164,7 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
                 overlay.conn_banner,
                 "",
             );
-            return;
+            return hits;
         }
         flow_too_small = true;
     }
@@ -165,6 +182,7 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
             line,
         );
     }
+    None
 }
 
 /// The classic panels: header, four panels, notices.

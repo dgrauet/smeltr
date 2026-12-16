@@ -1,10 +1,11 @@
 //! The memory map: one bar for the machine's memory, a tile per large
 //! buffer, and the model files opened.
 
+use super::hits::{Hits, Pick, Region, Target};
 use super::palette::Palette;
 use crate::flow::{DiskNow, MemoryMap, OpenedFile, Role, Scale};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -12,7 +13,7 @@ use smeltr_core::fmt::{binary_bytes, truncate};
 
 /// What one cell of the bar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cell {
+pub(super) enum Cell {
     /// A buffer tile: its index (to mark where one ends and the next
     /// starts) and its colour.
     Tile(usize, Color),
@@ -29,6 +30,27 @@ enum Cell {
 impl Cell {
     fn is_buffer(self) -> bool {
         matches!(self, Cell::Tile(..) | Cell::Small(_))
+    }
+
+    /// What selecting this cell selects.
+    fn target(self, mem: &MemoryMap) -> Target {
+        match self {
+            // The index comes from `mem.tiles` itself.
+            Cell::Tile(index, _) => {
+                mem.tiles
+                    .get(index)
+                    .map_or(Target::Region(Region::Free), |t| Target::Tile {
+                        id: t.buffer_id,
+                        born_ns: t.born_ns,
+                    })
+            }
+            Cell::Small(role) => Target::Small(role),
+            Cell::Unseen => Target::Region(Region::BeforeAttach),
+            Cell::ProcessRest => Target::Region(Region::ProcessRest),
+            Cell::Other => Target::Region(Region::Other),
+            Cell::Unknown => Target::Region(Region::Unknown),
+            Cell::Free => Target::Region(Region::Free),
+        }
     }
 }
 
@@ -91,12 +113,21 @@ fn cells(mem: &MemoryMap, width: u16, now_ns: u64, palette: &Palette) -> Vec<Cel
 }
 
 fn title(mem: &MemoryMap) -> String {
+    let name = match mem.scale {
+        Scale::GpuBudget => "GPU budget",
+        Scale::Unknown | Scale::PhysicalRam => "Unified memory",
+    };
+    format!("{name} — {}", figures(mem))
+}
+
+/// What the bar adds up to, against what: the title after its name.
+pub(super) fn figures(mem: &MemoryMap) -> String {
     // Everything the device holds, seen allocated or not.
     let held = mem.buffers_bytes.saturating_add(mem.unseen_bytes);
     match mem.scale {
-        Scale::Unknown => "Unified memory — waiting for samples".to_string(),
+        Scale::Unknown => "waiting for samples".to_string(),
         Scale::GpuBudget => format!(
-            "GPU budget — {} / {} (machine RAM not recorded)",
+            "{} / {} (machine RAM not recorded)",
             binary_bytes(held),
             binary_bytes(mem.scale_bytes)
         ),
@@ -108,10 +139,7 @@ fn title(mem: &MemoryMap) -> String {
                 Some(other) => binary_bytes(process.saturating_add(other)),
                 None => format!("process {}", binary_bytes(process)),
             };
-            let mut title = format!(
-                "Unified memory — {in_use} / {}",
-                binary_bytes(mem.scale_bytes)
-            );
+            let mut title = format!("{in_use} / {}", binary_bytes(mem.scale_bytes));
             if let Some(budget) = mem.budget_bytes.filter(|b| *b > 0) {
                 let pct = (u128::from(held) * 100 + u128::from(budget) / 2) / u128::from(budget);
                 title.push_str(&format!(" — {pct} % of GPU budget"));
@@ -219,12 +247,91 @@ fn cache_bracket(mem: &MemoryMap, buffer_cells: usize, width: usize) -> Option<S
     Some(format!("{}{text}", " ".repeat(start)))
 }
 
+/// Draws the bar over `area`, one segment per cell column, `pick.selected`
+/// reversed, and reports each run of cells of one target. Returns the
+/// cells drawn.
+pub(super) fn draw_bar(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    mem: &MemoryMap,
+    now_ns: u64,
+    palette: &Palette,
+    pick: Pick<'_>,
+) -> Vec<Cell> {
+    let Pick { selected, hits } = pick;
+    let cells = cells(mem, area.width, now_ns, palette);
+    for (i, cell) in cells.iter().enumerate() {
+        let x = area.x + i as u16;
+        let previous = i.checked_sub(1).map(|p| cells[p]);
+        let (bg, symbol) = match *cell {
+            // A thin rule where one tile ends and the next begins.
+            Cell::Tile(index, color) => match previous {
+                Some(Cell::Tile(prev, _)) if prev != index => (color, "▏"),
+                _ => (color, " "),
+            },
+            Cell::Small(role) => (palette.small(role), " "),
+            Cell::Unseen => (palette.unseen(), " "),
+            Cell::ProcessRest => (palette.process_rest(), " "),
+            Cell::Other => (palette.other(), " "),
+            Cell::Unknown => (palette.unknown(), if i % 4 == 2 { "?" } else { " " }),
+            Cell::Free => (palette.free(), " "),
+        };
+        let fg = if *cell == Cell::Unknown {
+            palette.dim()
+        } else {
+            palette.ink()
+        };
+        let target = cell.target(mem);
+        let style = if selected == Some(&target) {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        for y in area.y..area.y + area.height {
+            buf[(x, y)]
+                .set_symbol(symbol)
+                .set_bg(bg)
+                .set_fg(fg)
+                .set_style(style);
+        }
+        match hits.targets.last_mut() {
+            Some((rect, last)) if *last == target && rect.y == area.y => rect.width += 1,
+            _ => hits
+                .targets
+                .push((Rect::new(x, area.y, 1, area.height), target)),
+        }
+    }
+    cells
+}
+
 pub fn render_memory(
     frame: &mut Frame,
     area: Rect,
     mem: &MemoryMap,
     now_ns: u64,
     palette: &Palette,
+) {
+    render_memory_with(
+        frame,
+        area,
+        mem,
+        now_ns,
+        palette,
+        None,
+        &mut Hits::default(),
+    );
+}
+
+/// `render_memory`, drawing `selected` reversed and reporting each run of
+/// cells of one target in `hits`.
+pub(super) fn render_memory_with(
+    frame: &mut Frame,
+    area: Rect,
+    mem: &MemoryMap,
+    now_ns: u64,
+    palette: &Palette,
+    selected: Option<&Target>,
+    hits: &mut Hits,
 ) {
     let block = Block::default().borders(Borders::ALL).title(title(mem));
     let inner = block.inner(area);
@@ -246,34 +353,16 @@ pub fn render_memory(
     let legend_row = (h >= 2).then_some(bar_top + bar_height);
     let bracket_row = (h >= 4).then_some(bar_top + bar_height + 1);
 
-    let cells = cells(mem, inner.width, now_ns, palette);
+    let bar = Rect::new(inner.x, bar_top, inner.width, bar_height);
+    let cells = draw_bar(
+        frame.buffer_mut(),
+        bar,
+        mem,
+        now_ns,
+        palette,
+        Pick { selected, hits },
+    );
     let buf = frame.buffer_mut();
-    for (i, cell) in cells.iter().enumerate() {
-        let x = inner.x + i as u16;
-        let previous = i.checked_sub(1).map(|p| cells[p]);
-        let (bg, symbol) = match *cell {
-            // A thin rule where one tile ends and the next begins.
-            Cell::Tile(index, color) => match previous {
-                Some(Cell::Tile(prev, _)) if prev != index => (color, "▏"),
-                _ => (color, " "),
-            },
-            Cell::Small(role) => (palette.small(role), " "),
-            Cell::Unseen => (palette.unseen(), " "),
-            Cell::ProcessRest => (palette.process_rest(), " "),
-            Cell::Other => (palette.other(), " "),
-            Cell::Unknown => (palette.unknown(), if i % 4 == 2 { "?" } else { " " }),
-            Cell::Free => (palette.free(), " "),
-        };
-        let fg = if *cell == Cell::Unknown {
-            palette.dim()
-        } else {
-            palette.ink()
-        };
-        for y in bar_top..bar_top + bar_height {
-            buf[(x, y)].set_symbol(symbol).set_bg(bg).set_fg(fg);
-        }
-    }
-
     if let (Some(y), Some(budget)) = (marker_row, mem.budget_bytes) {
         let x = u128::from(budget) * u128::from(inner.width) / u128::from(mem.scale_bytes);
         if x < u128::from(inner.width) {
@@ -304,16 +393,21 @@ pub fn render_memory(
 /// so this is what was opened, not what has arrived in memory.
 use super::DISK_FLOOR_BYTES_PER_S;
 
+/// What the traced tree is doing with storage right now.
+pub(super) fn ssd_status(disk: &DiskNow) -> String {
+    match disk.read_bytes_per_s {
+        Some(rate) if rate >= DISK_FLOOR_BYTES_PER_S => {
+            format!("reading {}/s", binary_bytes(rate))
+        }
+        Some(_) => "idle".to_string(),
+        None => "files opened".to_string(),
+    }
+}
+
 pub fn render_files(frame: &mut Frame, area: Rect, files: &[OpenedFile], disk: &DiskNow) {
     // The rate is measured (physical reads of the traced tree); without the
     // counter the box only lists files and claims nothing about the disk.
-    let title = match disk.read_bytes_per_s {
-        Some(rate) if rate >= DISK_FLOOR_BYTES_PER_S => {
-            format!("SSD — reading {}/s", binary_bytes(rate))
-        }
-        Some(_) => "SSD — idle".to_string(),
-        None => "SSD — files opened".to_string(),
-    };
+    let title = format!("SSD — {}", ssd_status(disk));
     let mut block = Block::default().borders(Borders::ALL).title(title);
     if let Some(total) = disk.read_total_bytes {
         block = block.title_bottom(format!("read {} from disk", binary_bytes(total)));
