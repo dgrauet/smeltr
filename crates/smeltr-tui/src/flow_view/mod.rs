@@ -1,6 +1,7 @@
 //! Drawing the flow view with ratatui. Everything shown comes from
 //! `crate::flow`; nothing here computes a figure of its own.
 
+mod compact;
 mod cpu_box;
 mod hits;
 mod lanes;
@@ -46,6 +47,9 @@ const LINK_COLS: u16 = 4;
 pub enum FlowLayout {
     /// The machine map above the lanes.
     Full,
+    /// The map on two rows — the bar, then what the boxes say — above the
+    /// lanes.
+    Compact,
     LanesOnly,
     TooSmall,
 }
@@ -53,6 +57,8 @@ pub enum FlowLayout {
 pub fn layout_for(width: u16, height: u16) -> FlowLayout {
     if width >= 100 && height >= 28 {
         FlowLayout::Full
+    } else if width >= 80 && height >= 18 {
+        FlowLayout::Compact
     } else if width >= 60 && height >= 12 {
         FlowLayout::LanesOnly
     } else {
@@ -313,7 +319,20 @@ pub fn render_flow(
     {
         memory = MemoryMap::machine_at_rest(machine.ram_bytes, in_use);
     }
-    if layout == FlowLayout::Full && machine_only {
+    if layout == FlowLayout::Compact {
+        compact::render(
+            frame,
+            row(y, compact::ROWS),
+            &memory,
+            model,
+            palette,
+            hits::Pick {
+                selected: ctx.selected,
+                hits: &mut hits,
+            },
+        );
+        y += compact::ROWS;
+    } else if layout == FlowLayout::Full && machine_only {
         memory_bar::render_memory_with(
             frame,
             row(y, MEMORY_BOX_ROWS),

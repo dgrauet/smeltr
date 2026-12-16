@@ -338,6 +338,15 @@ pub(super) fn render_lanes(
     }
 }
 
+/// The GPU's share of the last 5 s spent working and what is in flight.
+pub(super) fn gpu_status(gpu: &GpuNow) -> String {
+    format!(
+        "{} % busy · {} in flight",
+        (u32::from(gpu.busy_permille_5s) + 5) / 10,
+        gpu.in_flight
+    )
+}
+
 /// Bytes on their way from storage to memory: one arrow crossing the gap
 /// between the two boxes.
 pub(super) fn render_disk_link(frame: &mut Frame, area: Rect, phase: u32, palette: &Palette) {
@@ -399,11 +408,7 @@ pub(super) fn render_gpu(
             " ".repeat(usize::from(bar) - filled as usize),
             Style::default().bg(palette.free()),
         ),
-        Span::raw(format!(
-            " {} % busy · {} in flight",
-            (u32::from(gpu.busy_permille_5s) + 5) / 10,
-            gpu.in_flight
-        )),
+        Span::raw(format!(" {}", gpu_status(gpu))),
     ];
     if let Some((name, percent)) = top_kernel {
         spans.push(Span::styled(

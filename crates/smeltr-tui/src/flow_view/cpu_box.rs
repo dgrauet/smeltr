@@ -48,6 +48,15 @@ pub fn render_cpu(frame: &mut Frame, area: Rect, cpu: &CpuNow, absent: &str, pal
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    frame.render_widget(
+        Paragraph::new(Line::from(cpu_spans(cpu, absent, palette))),
+        inner,
+    );
+}
+
+/// The cores and the traced tree's share, or `absent` when neither is
+/// known.
+pub(super) fn cpu_spans(cpu: &CpuNow, absent: &str, palette: &Palette) -> Vec<Span<'static>> {
     let mut spans = cpu
         .cores
         .as_ref()
@@ -67,5 +76,5 @@ pub fn render_cpu(frame: &mut Frame, area: Rect, cpu: &CpuNow, absent: &str, pal
             Style::default().fg(palette.dim()),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    spans
 }

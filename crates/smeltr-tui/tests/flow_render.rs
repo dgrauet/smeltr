@@ -540,8 +540,8 @@ fn flow(w: u16, h: u16, set: &FlowSet, ui: &UiState, ctx: FlowCtx) -> (bool, Buf
 #[test]
 fn layout_thresholds() {
     assert_eq!(layout_for(100, 28), FlowLayout::Full);
-    assert_eq!(layout_for(99, 28), FlowLayout::LanesOnly);
-    assert_eq!(layout_for(100, 27), FlowLayout::LanesOnly);
+    assert_eq!(layout_for(99, 28), FlowLayout::Compact);
+    assert_eq!(layout_for(100, 27), FlowLayout::Compact);
     assert_eq!(layout_for(60, 12), FlowLayout::LanesOnly);
     assert_eq!(layout_for(59, 12), FlowLayout::TooSmall);
     assert_eq!(layout_for(60, 11), FlowLayout::TooSmall);
@@ -1851,4 +1851,116 @@ fn the_gpu_link_pulses_only_with_buffers_in_flight() {
     let (a, b) = (frame(&idle, 0), frame(&idle, 1));
     assert!(cells(&a).iter().all(|(s, _)| s == "─"), "{}", dump(&a));
     assert!(changed(&a, &b).is_empty());
+}
+
+// ---- step 3: the compact layout --------------------------------------------
+
+#[test]
+fn mid_size_terminals_get_the_compact_layout() {
+    use FlowLayout::*;
+    for (w, h, expected) in [
+        (100, 28, Full),
+        (99, 28, Compact),
+        (100, 27, Compact),
+        (80, 18, Compact),
+        (79, 18, LanesOnly),
+        (80, 17, LanesOnly),
+        (60, 12, LanesOnly),
+        (59, 12, TooSmall),
+        (60, 11, TooSmall),
+    ] {
+        assert_eq!(layout_for(w, h), expected, "{w}x{h}");
+    }
+}
+
+#[test]
+fn the_compact_layout_keeps_the_machine_figures() {
+    let set = FlowSet::rebuild(FollowMode::Replay, Some(machine(32 * GIB)), &io_session());
+    let ui = UiState::default();
+    let full = dump(&flow(140, 40, &set, &ui, ctx_replay()).1);
+    let compact = dump(&flow(96, 24, &set, &ui, ctx_replay()).1);
+    // What the memory box's title says after its name.
+    let figures = full
+        .split("Unified memory — ")
+        .nth(1)
+        .unwrap()
+        .split('─')
+        .next()
+        .unwrap()
+        .to_string();
+    // Two rows labelled "now": the bar with its figures, then the rest.
+    let mut rows = compact.lines().skip_while(|l| !l.starts_with("now"));
+    let memory = rows.next().unwrap();
+    assert!(memory.contains(&figures), "{figures:?} not in {memory:?}");
+    let now = rows.next().unwrap();
+    assert!(now.starts_with("     "), "{now:?}");
+    // The lane keeps the name "memory" to itself.
+    assert_eq!(
+        compact.lines().filter(|l| l.starts_with("memory")).count(),
+        1
+    );
+    // The same words as the boxes: SSD title, CPU box, GPU box.
+    for part in [
+        "ssd idle",
+        "cpu P ",
+        "  E ",
+        "process 150 %",
+        "gpu ",
+        " % busy",
+    ] {
+        assert!(now.contains(part), "{part:?} not in {now:?}");
+    }
+    assert!(
+        full.contains("SSD — idle") && full.contains("process 150 %"),
+        "{full}"
+    );
+    // No boxes, and the lanes and the step card are still there.
+    assert!(!compact.contains('┌') && compact.contains("scopes") && compact.contains('▸'));
+}
+
+#[test]
+fn the_compact_bar_is_the_same_bar_and_can_be_selected() {
+    let set = replay_of(&one_buffer());
+    let (hits, buf) = flow_hits(96, 24, &set, ctx_replay());
+    let bar: Vec<&(Rect, Target)> = hits
+        .targets
+        .iter()
+        .filter(|(_, t)| !matches!(t, Target::Scope { .. }))
+        .collect();
+    let width: u16 = bar.iter().map(|(r, _)| r.width).sum();
+    assert!(width >= 20, "{bar:?}");
+    assert!(bar.iter().all(|(r, _)| r.height == 1 && r.y == bar[0].0.y));
+    // 512 MiB of 32 GiB: at least one cell is the buffer's.
+    let (rect, tile) = bar.iter().find(|(_, t)| *t == Target::Tile(1)).unwrap();
+    assert_eq!(buf[(rect.x, rect.y)].symbol(), " ");
+    let (_, buf) = flow_hits(96, 24, &set, selecting(tile, ctx_replay()));
+    assert!(buf[(rect.x, rect.y)].modifier.contains(Modifier::REVERSED));
+    assert!(step_row(&buf).starts_with("▸ buffer · 512.0 MiB"));
+}
+
+#[test]
+fn the_compact_layout_never_panics_across_sizes_and_states() {
+    let ambient = vec![
+        started(0, S, None),
+        vm(SEC, 5 * GIB, 4 * GIB, 0),
+        cores_in(S, None, 2 * SEC, &[100, 900], 1),
+    ];
+    let name = "étape-de-débruitage-".repeat(20);
+    let long = vec![entered(SEC, 1, None, &name), mark(60 * SEC, "end")];
+    let sets = [
+        FlowSet::rebuild(FollowMode::Replay, Some(machine(32 * GIB)), &io_session()),
+        FlowSet::rebuild(FollowMode::Replay, None, &sample_session()),
+        FlowSet::rebuild(FollowMode::Replay, Some(machine(32 * GIB)), &ambient),
+        FlowSet::rebuild(FollowMode::Replay, None, &long),
+        FlowSet::new(FollowMode::Live, Some(machine(32 * GIB))),
+    ];
+    let ui = UiState::default();
+    for set in &sets {
+        for w in 80..=99 {
+            for h in 18..=27 {
+                let (drawn, _) = flow(w, h, set, &ui, ctx_replay());
+                assert!(drawn, "{w}x{h}");
+            }
+        }
+    }
 }
