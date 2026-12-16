@@ -5,7 +5,10 @@ use crate::flow::{FlowSet, FollowMode};
 use crate::flow_view::Palette;
 use crate::render::{render_with_hits, FlowOverlay, Panel, RenderCtx, RenderOverlay};
 use crate::state::UiState;
-use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as CtEvent, KeyCode, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -43,6 +46,12 @@ pub struct App {
     pub(crate) flow_hits: Option<crate::flow_view::Hits>,
     /// The tile or scope the step card describes instead of the step.
     pub flow_selected: Option<crate::flow_view::Target>,
+    /// Whether the TUI takes mouse events. While it does, the terminal's
+    /// own text selection needs a modifier; `m` gives it back.
+    pub mouse_captured: bool,
+    /// What the terminal was last told: the event loop brings it in line
+    /// with `wants_mouse`.
+    capture_active: bool,
     /// Replay: a model of the whole session, so the lanes show what lies
     /// ahead of the scrub position.
     pub flow_whole: Option<FlowSet>,
@@ -78,6 +87,8 @@ impl App {
             flow_view: crate::flow_view::FlowView::default(),
             flow_hits: None,
             flow_selected: None,
+            mouse_captured: true,
+            capture_active: false,
             flow_whole: None,
             flow_frozen: None,
             follow_mode,
@@ -194,7 +205,13 @@ impl App {
         let mut term = Terminal::new(backend)?;
         let result = self.event_loop(&mut term, &mut rx).await;
         disable_raw_mode()?;
-        execute!(term.backend_mut(), LeaveAlternateScreen)?;
+        // Whatever the loop returned: a terminal left capturing the mouse
+        // stays unusable after the TUI is gone.
+        execute!(
+            term.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        )?;
         let _ = term.show_cursor();
         result
     }
@@ -212,10 +229,22 @@ impl App {
                 return Ok(());
             }
             if event::poll(Duration::from_millis(10))? {
-                if let CtEvent::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
+                match event::read()? {
+                    CtEvent::Key(key) if key.kind == KeyEventKind::Press => {
                         self.handle_key(key.code, key.modifiers);
                     }
+                    CtEvent::Mouse(mouse) => {
+                        self.handle_mouse(mouse.kind, mouse.column, mouse.row);
+                    }
+                    _ => {}
+                }
+            }
+            if self.wants_mouse() != self.capture_active {
+                self.capture_active = self.wants_mouse();
+                if self.capture_active {
+                    execute!(term.backend_mut(), EnableMouseCapture)?;
+                } else {
+                    execute!(term.backend_mut(), DisableMouseCapture)?;
                 }
             }
             if self.scrub.is_some() {
@@ -298,6 +327,34 @@ impl App {
         self.flow_view.zoom = self.flow_view.zoom.saturating_add(steps).clamp(min, max);
     }
 
+    /// Whether the terminal should send mouse events: only the flow view
+    /// has anything to click, and `m` turns it off there too.
+    pub fn wants_mouse(&self) -> bool {
+        self.show_flow && self.mouse_captured
+    }
+
+    /// A click selects what the last frame drew under it (or lets go of the
+    /// selection); the wheel zooms over the lanes. Only in the flow view.
+    pub fn handle_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        if !self.wants_mouse() {
+            return;
+        }
+        let Some(hits) = self.flow_hits.as_ref() else {
+            return;
+        };
+        let over_lanes = hits.lanes.is_some_and(|r| {
+            column >= r.x && column - r.x < r.width && row >= r.y && row - r.y < r.height
+        });
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.flow_selected = hits.at(column, row).cloned();
+            }
+            MouseEventKind::ScrollUp if over_lanes => self.zoom_by(1),
+            MouseEventKind::ScrollDown if over_lanes => self.zoom_by(-1),
+            _ => {}
+        }
+    }
+
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         self.status = None; // any key dismisses the previous status
         if self.filtering.is_some() {
@@ -373,6 +430,17 @@ impl App {
             KeyCode::Char('+') | KeyCode::Char('=') if self.show_flow => self.zoom_by(1),
             KeyCode::Char('-') if self.show_flow => self.zoom_by(-1),
             KeyCode::Char('0') if self.show_flow => self.flow_view.zoom = 0,
+            KeyCode::Char('m') => {
+                self.mouse_captured = !self.mouse_captured;
+                self.status = Some(
+                    if self.mouse_captured {
+                        "mouse on"
+                    } else {
+                        "mouse off — the terminal selects text again (m: back on)"
+                    }
+                    .to_string(),
+                );
+            }
             KeyCode::Char('n') if self.show_flow => {
                 self.flow.cycle();
                 if let Some(frozen) = self.flow_frozen.as_mut() {
@@ -640,6 +708,92 @@ mod tests {
         app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
         draw(&mut app, 50, 10); // too small for the flow view
         assert!(app.flow_hits.is_none());
+    }
+
+    fn rect_of(
+        app: &App,
+        wanted: impl Fn(&crate::flow_view::Target) -> bool,
+    ) -> ratatui::layout::Rect {
+        let hits = app.flow_hits.as_ref().unwrap();
+        hits.targets.iter().find(|(_, t)| wanted(t)).unwrap().0
+    }
+
+    const CLICK: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+
+    #[test]
+    fn a_click_selects_what_is_under_it_and_a_click_on_nothing_lets_go() {
+        use crate::flow_view::Target;
+        let mut app = selection_app();
+        let tile = rect_of(&app, |t| matches!(t, Target::Tile(_)));
+        app.handle_mouse(CLICK, tile.x + 1, tile.y + 1);
+        assert_eq!(app.flow_selected, Some(Target::Tile(1)));
+        let scope = rect_of(&app, |t| matches!(t, Target::Scope { .. }));
+        app.handle_mouse(CLICK, scope.x, scope.y);
+        assert!(matches!(app.flow_selected, Some(Target::Scope { .. })));
+        app.handle_mouse(CLICK, 0, 0);
+        assert!(app.flow_selected.is_none());
+        // Other buttons and plain movement select nothing.
+        app.handle_mouse(MouseEventKind::Down(MouseButton::Right), tile.x, tile.y);
+        app.handle_mouse(MouseEventKind::Moved, tile.x, tile.y);
+        assert!(app.flow_selected.is_none());
+    }
+
+    #[test]
+    fn the_wheel_zooms_over_the_lanes_and_nowhere_else() {
+        let mut app = selection_app();
+        let lanes = app.flow_hits.as_ref().unwrap().lanes.unwrap();
+        app.handle_mouse(MouseEventKind::ScrollUp, lanes.x + 5, lanes.y + 1);
+        app.handle_mouse(MouseEventKind::ScrollUp, lanes.x + 5, lanes.y + 1);
+        assert_eq!(app.flow_view.zoom, 2);
+        app.handle_mouse(MouseEventKind::ScrollDown, lanes.x + 5, lanes.y + 1);
+        assert_eq!(app.flow_view.zoom, 1);
+        app.handle_mouse(MouseEventKind::ScrollUp, lanes.x + 5, lanes.y - 1);
+        app.handle_mouse(MouseEventKind::ScrollUp, 0, 0);
+        assert_eq!(app.flow_view.zoom, 1);
+    }
+
+    #[test]
+    fn a_position_from_an_earlier_frame_selects_nothing() {
+        use crate::flow_view::Target;
+        // The terminal shrank: where the tile was is now something else.
+        let mut app = selection_app();
+        let tile = rect_of(&app, |t| matches!(t, Target::Tile(_)));
+        draw(&mut app, 70, 16); // lanes only: no memory bar
+        app.handle_mouse(CLICK, tile.x + 1, tile.y + 1);
+        assert!(!matches!(app.flow_selected, Some(Target::Tile(_))));
+        // And in the panels the mouse does nothing at all, even before the
+        // next frame is drawn.
+        let mut app = selection_app();
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        app.handle_mouse(CLICK, tile.x + 1, tile.y + 1);
+        app.handle_mouse(MouseEventKind::ScrollUp, tile.x, tile.y + 12);
+        assert!(app.flow_selected.is_none());
+        assert_eq!(app.flow_view.zoom, 0);
+    }
+
+    #[test]
+    fn m_gives_the_mouse_back_to_the_terminal_and_takes_it_again() {
+        let mut app = selection_app();
+        assert!(app.mouse_captured);
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(!app.mouse_captured);
+        assert!(!app.wants_mouse());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("mouse off — the terminal selects text again (m: back on)")
+        );
+        // Released: a click that still reaches us selects nothing.
+        let tile = rect_of(&app, |t| matches!(t, crate::flow_view::Target::Tile(_)));
+        app.handle_mouse(CLICK, tile.x, tile.y);
+        assert!(app.flow_selected.is_none());
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mouse_captured);
+        assert!(app.wants_mouse());
+        assert_eq!(app.status.as_deref(), Some("mouse on"));
+        // The panels have nothing to click: there the terminal keeps its
+        // own text selection.
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(!app.wants_mouse());
     }
 
     #[test]
