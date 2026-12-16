@@ -13,8 +13,8 @@ use smeltr_tui::flow::{
     Tile,
 };
 use smeltr_tui::flow_view::{
-    layout_for, ordinal, render_cpu, render_files, render_flow, render_memory, ColorDepth, FlowCtx,
-    FlowLayout, Palette,
+    layout_for, ordinal, render_cpu, render_files, render_flow, render_memory, window_for,
+    ColorDepth, FlowCtx, FlowLayout, FlowView, Palette,
 };
 use smeltr_tui::render::{render, FlowOverlay, Panel, RenderCtx, RenderOverlay, ReplayGauge};
 use smeltr_tui::state::UiState;
@@ -500,6 +500,7 @@ fn ctx_replay() -> FlowCtx<'static> {
         mode_label: "replay",
         replay: Some((60 * SEC, 60 * SEC)),
         whole: None,
+        ..FlowCtx::default()
     }
 }
 
@@ -508,6 +509,7 @@ fn ctx_live() -> FlowCtx<'static> {
         mode_label: "live",
         replay: None,
         whole: None,
+        ..FlowCtx::default()
     }
 }
 
@@ -658,6 +660,7 @@ fn replay_cursor_sits_at_the_scrub_position_and_live_cursor_at_now() {
             mode_label: "replay",
             replay: Some((pos, 60 * SEC)),
             whole: None,
+            ..FlowCtx::default()
         };
         i64::from(cursor_column(
             &flow(120, 30, &set, &UiState::default(), ctx).1,
@@ -722,6 +725,7 @@ fn in_replay_the_lanes_cover_the_whole_session_not_only_what_was_played() {
         mode_label: "replay",
         replay: Some((15 * SEC, 60 * SEC)),
         whole,
+        ..FlowCtx::default()
     };
     assert_eq!(late_gpu_ink(at_15s(None)), 0);
     assert!(late_gpu_ink(at_15s(Some(&whole))) > 10);
@@ -979,6 +983,7 @@ fn flow_view_never_panics_across_sizes() {
         mode_label: "replay",
         replay: Some((0, 0)),
         whole: None,
+        ..FlowCtx::default()
     };
     let _ = flow(120, 30, &empty, &UiState::default(), zero);
     let one = FlowSet::rebuild(FollowMode::Replay, None, &[mark(5, "only")]);
@@ -1077,6 +1082,7 @@ fn disk_and_cpu_lanes_show_when_the_work_happened() {
         mode_label: "replay",
         replay: Some((15 * SEC, 60 * SEC)),
         whole: Some(&whole),
+        ..FlowCtx::default()
     };
     let (_, buf) = flow(110, 30, &played, &UiState::default(), ctx);
     // 100 plot columns for 60 s: reads from 2 s to 10 s, load after 20 s.
@@ -1201,6 +1207,7 @@ fn replaying_a_session_with_no_traced_process_shows_the_machine() {
         mode_label: "replay",
         replay: Some((20 * SEC, 20 * SEC)),
         whole: None,
+        ..FlowCtx::default()
     };
     let (_, buf) = flow(120, 30, &set, &UiState::default(), ctx);
     let out = dump(&buf);
@@ -1276,6 +1283,7 @@ fn app_frame(w: u16, h: u16, flow: bool, status: Option<&str>) -> String {
             set: &set,
             whole: None,
             palette: &palette,
+            view: FlowView::default(),
         }),
         ..Default::default()
     };
@@ -1352,4 +1360,123 @@ fn the_too_small_notice_is_readable_on_the_narrow_terminal_that_causes_it() {
     );
     // Without the flow view asked for, nothing is said.
     assert!(!app_frame(58, 20, false, None).contains("too small"));
+}
+
+// ---- step 3: zoom ---------------------------------------------------------
+
+#[test]
+fn the_live_window_follows_the_zoom_level() {
+    let now = 3_600 * SEC;
+    let width = |zoom| {
+        let (from, to) = window_for(None, 0, now, zoom);
+        assert_eq!(to, now);
+        (to - from) / SEC
+    };
+    assert_eq!(
+        [-3, -2, -1, 0, 1, 2, 3].map(width),
+        [1800, 600, 300, 120, 60, 30, 15]
+    );
+    // Out-of-range levels are the nearest one; a young recording starts at 0.
+    assert_eq!((width(-9), width(9)), (1800, 15));
+    assert_eq!(window_for(None, 0, 10 * SEC, 0), (0, 10 * SEC));
+    assert_eq!(window_for(None, 0, 0, 0), (0, 1));
+}
+
+#[test]
+fn a_zoomed_replay_window_stays_around_the_cursor_and_inside_the_session() {
+    let first = 7 * SEC; // sessions do not start at zero
+    let at = |position, zoom| {
+        let (from, to) = window_for(Some((position, 60 * SEC)), first, 0, zoom);
+        (from - first, to - first)
+    };
+    assert_eq!(at(30 * SEC, 0), (0, 60 * SEC));
+    assert_eq!(at(30 * SEC, -2), (0, 60 * SEC));
+    assert_eq!(at(30 * SEC, 2), (22 * SEC + SEC / 2, 37 * SEC + SEC / 2));
+    assert_eq!(at(0, 2), (0, 15 * SEC));
+    assert_eq!(at(60 * SEC, 2), (45 * SEC, 60 * SEC));
+    // Never closer than five seconds, never wider than the session.
+    assert_eq!(at(30 * SEC, 12), (27 * SEC + SEC / 2, 32 * SEC + SEC / 2));
+    assert_eq!(
+        window_for(Some((SEC, 3 * SEC)), first, 0, 5),
+        (first, first + 3 * SEC)
+    );
+    let (from, to) = window_for(Some((0, 0)), first, 0, 3);
+    assert!(to > from);
+}
+
+/// Columns holding ink anywhere in the lane that starts at `label` and
+/// ends where the lane `next` starts.
+fn lane_columns(buffer: &Buffer, label: &str, next: &str) -> std::collections::BTreeSet<usize> {
+    let text = dump(buffer);
+    text.lines()
+        .skip_while(|l| !l.starts_with(label))
+        .take_while(|l| !l.starts_with(next))
+        .flat_map(ink)
+        .collect()
+}
+
+fn zoomed(zoom: i8, position: u64) -> FlowCtx<'static> {
+    FlowCtx {
+        mode_label: "replay",
+        replay: Some((position, 60 * SEC)),
+        view: FlowView { zoom },
+        ..FlowCtx::default()
+    }
+}
+
+#[test]
+fn zooming_in_spreads_the_same_activity_over_more_columns() {
+    // One command buffer running from 28 s to 32 s of a 60 s session.
+    let events = vec![
+        started(0, S, Some(100)),
+        committed(28 * SEC, 1),
+        scheduled(28 * SEC + 1, 1),
+        completed(32 * SEC, 1),
+        mark(60 * SEC, "end"),
+    ];
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &events);
+    let ui = UiState::default();
+    let cols = |zoom| {
+        let (_, buf) = flow(110, 30, &set, &ui, zoomed(zoom, 30 * SEC));
+        lane_columns(&buf, "gpu", "cpu").len()
+    };
+    let (whole, closer) = (cols(0), cols(2));
+    // 100 plot columns: 4 s of 60 is about 7 of them, 4 s of 15 about 27.
+    assert!((6..=8).contains(&whole), "{whole}");
+    assert!((25..=28).contains(&closer), "{closer}");
+}
+
+#[test]
+fn a_zoomed_replay_labels_both_ends_of_its_ruler_and_says_so() {
+    let set = FlowSet::rebuild(FollowMode::Replay, None, &sample_session());
+    let ui = UiState::default();
+    let (_, buf) = flow(110, 30, &set, &ui, zoomed(2, 30 * SEC));
+    let out = dump(&buf);
+    let ruler = out.lines().find(|l| l.contains('▾')).unwrap();
+    assert!(
+        ruler.contains("00:22") && ruler.contains("00:30"),
+        "{ruler}"
+    );
+    assert!(ruler.trim_end().ends_with("00:37"), "{ruler}");
+    assert!(out.lines().next().unwrap().contains("· zoom ×4"), "{out}");
+    // Unzoomed: no claim, and the ruler ends at the cursor label as before.
+    let (_, buf) = flow(110, 30, &set, &ui, zoomed(0, 30 * SEC));
+    assert!(!dump(&buf).contains("zoom"), "{}", dump(&buf));
+}
+
+#[test]
+fn a_live_view_says_which_window_it_shows_when_not_the_default() {
+    let set = FlowSet::rebuild(FollowMode::Live, None, &sample_session());
+    let ui = UiState::default();
+    let ctx = |zoom| FlowCtx {
+        view: FlowView { zoom },
+        ..ctx_live()
+    };
+    let header = |zoom| {
+        let (_, buf) = flow(110, 30, &set, &ui, ctx(zoom));
+        dump(&buf).lines().next().unwrap().to_string()
+    };
+    assert!(header(2).contains("· window 30 s"), "{}", header(2));
+    assert!(header(-1).contains("· window 5 min"), "{}", header(-1));
+    assert!(!header(0).contains("window"), "{}", header(0));
 }

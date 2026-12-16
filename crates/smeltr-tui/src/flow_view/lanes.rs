@@ -26,6 +26,9 @@ pub(super) struct TimeRange {
     pub start_label: String,
     /// Shown next to the cursor.
     pub cursor_label: String,
+    /// Shown at the right edge when the range ends before the session
+    /// does, if the cursor leaves it room.
+    pub end_label: Option<String>,
 }
 
 impl TimeRange {
@@ -184,6 +187,13 @@ pub(super) fn render_lanes(
         put(buf, x, rows.ruler, "▏", Style::default().fg(palette.mark()));
     }
     let label_len = range.cursor_label.chars().count() as u16;
+    if let Some(end) = &range.end_label {
+        let len = end.chars().count() as u16;
+        // Clear of the cursor and of its label, whichever side that is on.
+        if width > len && width - len > cursor + label_len + 3 {
+            put(buf, rows.memory.x + width - len, rows.ruler, end, dim);
+        }
+    }
     if label_len > 0 && cursor > label_len {
         let x = rows.memory.x + cursor - label_len - 1;
         put(buf, x, rows.ruler, &range.cursor_label, dim);

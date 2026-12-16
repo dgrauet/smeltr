@@ -197,6 +197,7 @@ fn the_flow_model_holds_on_a_recorded_session() {
             mode_label: "replay",
             replay: Some((midpoint - first, last - first)),
             whole: None,
+            ..FlowCtx::default()
         };
         for (w, h) in [(150, 41), (80, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();

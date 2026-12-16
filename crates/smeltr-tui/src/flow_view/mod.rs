@@ -22,8 +22,14 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use smeltr_core::fmt::{binary_bytes, truncate};
 
-/// What the live view shows: the last two minutes.
-const LIVE_WINDOW_NS: u64 = 120_000_000_000;
+/// What the live view shows, by zoom level −3..=3; the default is the last
+/// two minutes.
+const LIVE_WINDOWS_S: [u64; 7] = [1800, 600, 300, 120, 60, 30, 15];
+/// The closest a replay zooms in.
+const REPLAY_MIN_WINDOW_NS: u64 = 5_000_000_000;
+/// Zoom levels the keys and the wheel move between.
+pub const LIVE_ZOOM: (i8, i8) = (-3, 3);
+pub const REPLAY_ZOOM: (i8, i8) = (0, 12);
 /// Rows of the memory box: borders, marker, bar, legend, cache bracket.
 const MEMORY_BOX_ROWS: u16 = 8;
 const GPU_BOX_ROWS: u16 = 3;
@@ -50,7 +56,15 @@ pub fn layout_for(width: u16, height: u16) -> FlowLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// How the user is looking at the view: nothing here comes from the
+/// recording.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlowView {
+    /// 0 is the default span of the lanes; positive is closer.
+    pub zoom: i8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FlowCtx<'a> {
     pub mode_label: &'static str,
     /// Replay: `Some((position_ns, duration_ns))` relative to the session
@@ -60,6 +74,7 @@ pub struct FlowCtx<'a> {
     /// so the timeline shows what lies ahead of the scrub position; the
     /// boxes and the step card stay at that position.
     pub whole: Option<&'a FlowSet>,
+    pub view: FlowView,
 }
 
 fn header(set: &FlowSet, ctx: FlowCtx<'_>) -> String {
@@ -74,33 +89,95 @@ fn header(set: &FlowSet, ctx: FlowCtx<'_>) -> String {
     if let (Some(index), true) = (set.followed_index(), set.recordings() > 1) {
         header.push_str(&format!(" · {}/{} (n: next)", index + 1, set.recordings()));
     }
+    if let Some(zoom) = zoom_label(set, ctx) {
+        header.push_str(&format!(" · {zoom}"));
+    }
     header.push_str(" · f: panels");
     header
+}
+
+/// The span of the lanes: `(from_ns, to_ns)`, never empty.
+///
+/// Live (`replay` is `None`): a window ending now, its width set by the
+/// zoom level. Replay (`Some((position_ns, duration_ns))`): the whole
+/// session at level 0, halved per level down to five seconds, centred on
+/// the cursor and kept inside the session.
+pub fn window_for(replay: Option<(u64, u64)>, first_ns: u64, now_ns: u64, zoom: i8) -> (u64, u64) {
+    match replay {
+        None => {
+            let level = (i16::from(zoom) + 3).clamp(0, 6) as usize;
+            let to = now_ns.max(1);
+            (to.saturating_sub(LIVE_WINDOWS_S[level] * 1_000_000_000), to)
+        }
+        Some((position_ns, duration_ns)) => {
+            let duration = duration_ns.max(1);
+            let halvings = u32::from(zoom.clamp(REPLAY_ZOOM.0, REPLAY_ZOOM.1).unsigned_abs());
+            let width = (duration >> halvings)
+                .max(REPLAY_MIN_WINDOW_NS)
+                .min(duration);
+            let from = position_ns
+                .min(duration)
+                .saturating_sub(width / 2)
+                .min(duration - width);
+            (
+                first_ns.saturating_add(from),
+                first_ns.saturating_add(from + width),
+            )
+        }
+    }
+}
+
+/// What the header says about the zoom, when it is not the default.
+fn zoom_label(set: &FlowSet, ctx: FlowCtx<'_>) -> Option<String> {
+    let model = set.followed()?;
+    let first = model.span_ns().map_or(0, |(first, _)| first);
+    let (from, to) = window_for(ctx.replay, first, model.now_ns(), ctx.view.zoom);
+    match ctx.replay {
+        None if ctx.view.zoom == 0 => None,
+        None => {
+            let secs = (i16::from(ctx.view.zoom) + 3).clamp(0, 6) as usize;
+            let secs = LIVE_WINDOWS_S[secs];
+            Some(if secs < 60 {
+                format!("window {secs} s")
+            } else {
+                format!("window {} min", secs / 60)
+            })
+        }
+        Some((_, duration_ns)) => {
+            let width = to.saturating_sub(from).max(1);
+            let factor = (duration_ns.max(1) + width / 2) / width;
+            (factor > 1).then(|| format!("zoom ×{factor}"))
+        }
+    }
 }
 
 fn time_range(model: &FlowModel, ctx: FlowCtx<'_>) -> TimeRange {
     match ctx.replay {
         Some((position_ns, duration_ns)) => {
-            let from_ns = model.span_ns().map_or(0, |(first, _)| first);
+            let first = model.span_ns().map_or(0, |(first, _)| first);
+            let (from_ns, to_ns) = window_for(ctx.replay, first, model.now_ns(), ctx.view.zoom);
+            let zoomed = to_ns - from_ns < duration_ns;
             TimeRange {
                 from_ns,
-                to_ns: from_ns.saturating_add(duration_ns.max(1)),
-                cursor_ns: from_ns.saturating_add(position_ns),
-                start_label: mmss(0),
+                to_ns,
+                cursor_ns: first.saturating_add(position_ns),
+                start_label: mmss(from_ns - first),
                 cursor_label: mmss(position_ns),
+                end_label: zoomed.then(|| mmss(to_ns - first)),
             }
         }
         None => {
             // Timestamps count from the start of the recording: a young
             // one spans less than the window, and the label says how much.
             let now = model.now_ns();
-            let from_ns = now.saturating_sub(LIVE_WINDOW_NS);
+            let (from_ns, to_ns) = window_for(None, 0, now, ctx.view.zoom);
             TimeRange {
                 from_ns,
-                to_ns: now.max(1),
+                to_ns,
                 cursor_ns: now,
                 start_label: format!("-{}", mmss(now - from_ns)),
                 cursor_label: "now".to_string(),
+                end_label: None,
             }
         }
     }

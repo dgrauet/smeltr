@@ -37,6 +37,8 @@ pub struct App {
     /// Whether the flow view was shown before a key left it for the models
     /// view or the filter prompt: where leaving those returns to.
     came_from_flow: bool,
+    /// How the user is looking at the flow view (zoom).
+    pub flow_view: crate::flow_view::FlowView,
     /// Replay: a model of the whole session, so the lanes show what lies
     /// ahead of the scrub position.
     pub flow_whole: Option<FlowSet>,
@@ -69,6 +71,7 @@ impl App {
             flow: FlowSet::new(follow_mode, None),
             show_flow: true,
             came_from_flow: false,
+            flow_view: crate::flow_view::FlowView::default(),
             flow_whole: None,
             flow_frozen: None,
             follow_mode,
@@ -243,12 +246,24 @@ impl App {
                         set: self.flow_shown(),
                         whole: self.flow_whole.as_ref(),
                         palette: &self.palette,
+                        view: self.flow_view,
                     }),
                 };
                 term.draw(|f| render(f, &self.state, ctx, overlay))?;
                 last_draw = Instant::now();
             }
         }
+    }
+
+    /// Moves the lanes' zoom by `steps` levels (positive is closer), within
+    /// what the mode offers.
+    fn zoom_by(&mut self, steps: i8) {
+        let (min, max) = if self.scrub.is_some() {
+            crate::flow_view::REPLAY_ZOOM
+        } else {
+            crate::flow_view::LIVE_ZOOM
+        };
+        self.flow_view.zoom = self.flow_view.zoom.saturating_add(steps).clamp(min, max);
     }
 
     pub fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -317,6 +332,9 @@ impl App {
                 self.show_flow = !self.show_flow;
                 self.show_models &= !self.show_flow;
             }
+            KeyCode::Char('+') | KeyCode::Char('=') if self.show_flow => self.zoom_by(1),
+            KeyCode::Char('-') if self.show_flow => self.zoom_by(-1),
+            KeyCode::Char('0') if self.show_flow => self.flow_view.zoom = 0,
             KeyCode::Char('n') if self.show_flow => {
                 self.flow.cycle();
                 if let Some(frozen) = self.flow_frozen.as_mut() {
@@ -487,6 +505,33 @@ mod tests {
         app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
         app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
         assert_eq!(app.state.events_total, 0);
+    }
+
+    #[test]
+    fn plus_minus_and_zero_zoom_the_flow_view_only() {
+        let key = |app: &mut App, c| app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        let mut app = App::new("live");
+        key(&mut app, '+');
+        key(&mut app, '=');
+        assert_eq!(app.flow_view.zoom, 2);
+        for _ in 0..40 {
+            key(&mut app, '+');
+        }
+        let closest = app.flow_view.zoom;
+        key(&mut app, '+');
+        assert_eq!(app.flow_view.zoom, closest, "clamped");
+        key(&mut app, '0');
+        assert_eq!(app.flow_view.zoom, 0);
+        for _ in 0..40 {
+            key(&mut app, '-');
+        }
+        assert_eq!(app.flow_view.zoom, -3);
+        key(&mut app, '0');
+        key(&mut app, 'f'); // panels: the keys do nothing
+        key(&mut app, '+');
+        assert_eq!(app.flow_view.zoom, 0);
+        key(&mut app, '-');
+        assert_eq!(app.flow_view.zoom, 0);
     }
 
     #[test]

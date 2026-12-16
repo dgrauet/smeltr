@@ -71,6 +71,7 @@ pub struct FlowOverlay<'a> {
     /// Replay: a model of the whole session, for the lanes.
     pub whole: Option<&'a crate::flow::FlowSet>,
     pub palette: &'a crate::flow_view::Palette,
+    pub view: crate::flow_view::FlowView,
 }
 
 /// Shown when the flow view was asked for and does not fit under the
@@ -135,6 +136,7 @@ pub fn render(frame: &mut Frame, state: &UiState, ctx: RenderCtx, overlay: Rende
             mode_label: ctx.mode_label,
             replay: overlay.replay.map(|g| (g.position_ns, g.duration_ns)),
             whole: flow.whole,
+            view: flow.view,
         };
         if crate::flow_view::render_flow(frame, outer[1], flow.set, state, flow_ctx, flow.palette) {
             render_timeline(
