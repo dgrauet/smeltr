@@ -81,6 +81,36 @@ impl Series {
         }
     }
 
+    /// Spreads `amount` over `[start_ns, end_ns)` in proportion to the time
+    /// each bucket covers, losing nothing to rounding. For a `Sum` series
+    /// fed by a counter read at intervals: what was counted happened during
+    /// the interval, not at the instant it was read.
+    pub fn add_amount(&mut self, start_ns: u64, end_ns: u64, amount: u64) {
+        if end_ns <= start_ns {
+            let i = self.bucket_for(start_ns);
+            self.buckets[i] = self.buckets[i].saturating_add(amount);
+            return;
+        }
+        self.bucket_for(start_ns);
+        let last = self.bucket_for(end_ns - 1);
+        let origin = self.origin_ns.unwrap_or(0);
+        let first = self.index_of(start_ns);
+        let span = u128::from(end_ns - start_ns);
+        let mut given = 0u64;
+        for i in first..=last {
+            let lo = origin.saturating_add(i as u64 * self.bucket_ns);
+            let hi = lo.saturating_add(self.bucket_ns);
+            let covered = hi.min(end_ns).saturating_sub(lo.max(start_ns));
+            let share = if i == last {
+                amount - given
+            } else {
+                (u128::from(amount) * u128::from(covered) / span) as u64
+            };
+            given += share;
+            self.buckets[i] = self.buckets[i].saturating_add(share);
+        }
+    }
+
     /// `columns` values covering `[from_ns, to_ns)`. A `Max` column is the
     /// peak of the buckets it touches; a `Sum` column is the share of each
     /// bucket it covers.
@@ -303,5 +333,33 @@ mod tests {
         let mut sum = Series::new(Merge::Sum);
         sum.record(0, 8);
         assert_eq!(sum.resample(0, B, 4), vec![2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn add_amount_spreads_over_the_span_and_conserves_the_total() {
+        let mut s = Series::new(Merge::Sum);
+        // 1001 units over 3 buckets and a half: nothing may be lost to
+        // rounding, or a disk lane would under-report what was read.
+        s.add_amount(0, 3 * SERIES_BUCKET_NS + SERIES_BUCKET_NS / 2, 1001);
+        let out = s.resample(0, 4 * SERIES_BUCKET_NS, 4);
+        assert_eq!(out.iter().sum::<u64>(), 1001);
+        assert_eq!(out[0], 286);
+        assert_eq!(out[1], 286);
+        assert_eq!(out[2], 286);
+        assert_eq!(out[3], 143);
+    }
+
+    #[test]
+    fn add_amount_gives_the_rounding_remainder_to_the_last_bucket() {
+        let mut s = Series::new(Merge::Sum);
+        s.add_amount(0, 3 * SERIES_BUCKET_NS, 1000);
+        assert_eq!(s.resample(0, 3 * SERIES_BUCKET_NS, 3), vec![333, 333, 334]);
+    }
+
+    #[test]
+    fn add_amount_over_an_empty_span_lands_on_its_instant() {
+        let mut s = Series::new(Merge::Sum);
+        s.add_amount(SERIES_BUCKET_NS, SERIES_BUCKET_NS, 7);
+        assert_eq!(s.resample(0, 2 * SERIES_BUCKET_NS, 2), vec![0, 7]);
     }
 }

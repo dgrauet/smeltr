@@ -71,6 +71,29 @@ type LoadedSession = (
     Vec<smeltr_core::event::Event>,
 );
 
+/// One `ProcFootprint` event as `sessions show` prints it. The cumulative
+/// disk and CPU counters are raw, like the footprint: this listing is for
+/// reading what was recorded, not a summary.
+fn footprint_line(
+    pid: u32,
+    name: &str,
+    phys_bytes: u64,
+    lifetime_max_bytes: u64,
+    disk_read_bytes: Option<u64>,
+    cpu_time_ns: Option<u64>,
+) -> String {
+    let mut line = format!(
+        "ProcFootprint pid={pid} {name} phys={phys_bytes} lifetime_max={lifetime_max_bytes}"
+    );
+    if let Some(read) = disk_read_bytes {
+        line.push_str(&format!(" disk_read={read}"));
+    }
+    if let Some(cpu) = cpu_time_ns {
+        line.push_str(&format!(" cpu_time_ms={}", cpu / 1_000_000));
+    }
+    line
+}
+
 /// Session directory names, oldest to newest by start time (#270): sorted by
 /// directory name, every `post-mortem-*` listed after every dated session.
 /// Read from disk — the daemon's list came from the same directory, and an
@@ -251,10 +274,16 @@ fn print_session(
                 name,
                 phys_footprint_bytes,
                 lifetime_max_phys_footprint_bytes,
+                disk_read_bytes,
+                cpu_time_ns,
                 ..
-            } => format!(
-                "ProcFootprint pid={pid} {name} phys={phys_footprint_bytes} \
-                 lifetime_max={lifetime_max_phys_footprint_bytes}"
+            } => footprint_line(
+                *pid,
+                name,
+                *phys_footprint_bytes,
+                *lifetime_max_phys_footprint_bytes,
+                *disk_read_bytes,
+                *cpu_time_ns,
             ),
             smeltr_core::event::Payload::JetsamKill {
                 killed_pid,
@@ -442,5 +471,21 @@ mod tests {
             }
             _ => panic!("expected Scoped"),
         }
+    }
+
+    #[test]
+    fn a_footprint_line_shows_the_disk_and_cpu_counters_when_recorded() {
+        use super::footprint_line;
+        let line = footprint_line(42, "python", 1000, 2000, Some(1 << 30), Some(2_500_000_000));
+        assert_eq!(
+            line,
+            "ProcFootprint pid=42 python phys=1000 lifetime_max=2000 \
+             disk_read=1073741824 cpu_time_ms=2500"
+        );
+        // A session recorded before the counters keeps its line unchanged.
+        assert_eq!(
+            footprint_line(42, "python", 1000, 2000, None, None),
+            "ProcFootprint pid=42 python phys=1000 lifetime_max=2000"
+        );
     }
 }

@@ -104,7 +104,7 @@ stays on). Use when counter sampling overhead is undesirable.
 | `smeltr record [--name N] [--no-hook] -- <cmd>` | Capture a run (optionally named); needs a running daemon |
 | `smeltr record --gputrace <N> \| --gputrace-scope <NAME> -- <cmd>` | Also write a `.gputrace` (Xcode Metal debugger) of the first N command buffers, or of one named scope — gigabytes, opt-in |
 | `smeltr mark <label> [--session <ref>]` | Append a marker; defaults to the newest active recording, `--session` targets one explicitly |
-| `smeltr tui` | Live event feed / timeline (auto-reconnects if the daemon restarts) |
+| `smeltr tui` | Live flow view — memory map, disk, CPU and GPU activity, scopes; `f` for the event feed / timeline panels (auto-reconnects if the daemon restarts) |
 | `smeltr tail [--session <ref>]` | Stream the live event bus as NDJSON on stdout |
 | `smeltr sessions ls` | List sessions on disk (annotates ambient/scoped) |
 | `smeltr sessions show <id>` | Session metadata, then every event |

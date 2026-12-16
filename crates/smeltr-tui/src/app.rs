@@ -64,7 +64,7 @@ impl App {
             filtering: None,
             scrub: None,
             flow: FlowSet::new(follow_mode, None),
-            show_flow: false,
+            show_flow: true,
             flow_whole: None,
             flow_frozen: None,
             follow_mode,
@@ -388,12 +388,13 @@ mod tests {
     #[test]
     fn f_toggles_the_flow_view_and_n_cycles_only_inside_it() {
         let mut app = App::new("live");
-        assert!(!app.show_flow);
-        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
-        assert!(app.show_flow);
+        assert!(app.show_flow, "the TUI opens on the flow view");
         app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE); // no recording: no panic
         app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
-        assert!(!app.show_flow);
+        assert!(!app.show_flow, "f shows the classic panels");
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(app.show_flow);
+        assert!(App::new("replay").show_flow);
     }
 
     #[test]
@@ -405,14 +406,14 @@ mod tests {
         app.ingest(&started(2, b, Some(2)));
         assert_eq!(app.flow.followed_id(), Some(b));
         app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(app.flow.followed_id(), Some(a));
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE); // to the panels
+        app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
         assert_eq!(
             app.flow.followed_id(),
-            Some(b),
+            Some(a),
             "n is inert outside the flow view"
         );
-        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
-        app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
-        assert_eq!(app.flow.followed_id(), Some(a));
     }
 
     #[test]
@@ -420,7 +421,7 @@ mod tests {
         // Both take the whole area under the header: the last one asked
         // for is the one shown, and leaving it returns to the panels.
         let mut app = App::new("live");
-        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!((app.show_models, app.show_flow) == (false, true));
         app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE);
         assert!((app.show_models, app.show_flow) == (true, false));
         app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
@@ -507,7 +508,7 @@ mod tests {
     #[test]
     fn slash_leaves_the_flow_view_so_the_filter_prompt_is_visible() {
         let mut app = App::new("live");
-        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(app.show_flow);
         app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
         assert!(!app.show_flow);
         assert_eq!(app.filtering.as_deref(), Some(""));
@@ -526,7 +527,7 @@ mod tests {
     #[test]
     fn existing_keys_still_work_while_the_flow_view_is_shown() {
         let mut app = App::new("live");
-        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(app.show_flow);
         app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
         assert!(app.paused);
         app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);

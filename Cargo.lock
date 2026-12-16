@@ -2631,6 +2631,7 @@ dependencies = [
  "async-trait",
  "libc",
  "mach2",
+ "serial_test",
  "smeltr-core",
  "smeltr-probes-core",
  "tokio",

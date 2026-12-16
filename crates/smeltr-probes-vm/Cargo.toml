@@ -19,3 +19,4 @@ mach2 = "0.4"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
+serial_test = "3"

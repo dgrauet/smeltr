@@ -1,7 +1,9 @@
+pub mod cpu;
 pub mod machine;
 pub mod probe;
 pub mod raw;
 
+pub use cpu::CpuProbe;
 pub use machine::machine_info;
 pub use probe::VmProbe;
 pub use raw::{compute_rate, read_sys, VmRaw};

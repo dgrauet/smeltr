@@ -5,7 +5,7 @@
 //! traced process. The set keeps one model per recording and follows the
 //! most recently started one.
 
-use super::{FlowModel, MAX_MODELS};
+use super::{Cores, FlowModel, MAX_MODELS};
 use smeltr_core::event::{Event, Payload, Source};
 use smeltr_core::session::MachineInfo;
 use uuid::Uuid;
@@ -33,6 +33,7 @@ pub struct FlowSet {
     recordings: Vec<Recording>,
     followed: Option<Uuid>,
     system_in_use: Option<u64>,
+    host_cores: Option<Cores>,
 }
 
 impl FlowSet {
@@ -43,6 +44,7 @@ impl FlowSet {
             recordings: Vec::new(),
             followed: None,
             system_in_use: None,
+            host_cores: None,
         }
     }
 
@@ -73,6 +75,21 @@ impl FlowSet {
             for r in self.recordings.iter_mut().filter(|r| !r.ended) {
                 r.model.set_system_in_use(Some(in_use));
             }
+        }
+        // The global probe's core samples carry no pid: they describe the
+        // machine, whatever is being recorded.
+        if let (
+            Payload::CpuCoreSample {
+                busy_permille,
+                efficiency_cores,
+            },
+            None,
+        ) = (&ev.payload, ev.pid)
+        {
+            self.host_cores = Some(Cores {
+                busy_permille: busy_permille.clone(),
+                efficiency_cores: *efficiency_cores,
+            });
         }
         let Some(i) = self.recording_for(ev) else {
             return;
@@ -182,6 +199,12 @@ impl FlowSet {
     }
 
     /// Memory in use on the whole machine, when a system sample was seen.
+    /// Load of the machine's cores, from the latest sample that belongs to
+    /// no recording. For the screen shown while nothing is recorded.
+    pub fn host_cores(&self) -> Option<&Cores> {
+        self.host_cores.as_ref()
+    }
+
     pub fn system_in_use(&self) -> Option<u64> {
         self.system_in_use
     }

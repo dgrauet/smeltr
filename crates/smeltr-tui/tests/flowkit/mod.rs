@@ -110,6 +110,53 @@ pub fn footprint_in(session: Uuid, ts: u64, pid: u32, bytes: u64) -> Event {
             phys_footprint_bytes: bytes,
             lifetime_max_phys_footprint_bytes: bytes,
             is_traced_root: pid == 100,
+            disk_read_bytes: None,
+            disk_written_bytes: None,
+            cpu_time_ns: None,
+        },
+    )
+}
+
+/// A footprint sample carrying the cumulative disk-read and CPU counters.
+pub fn footprint_io(ts: u64, pid: u32, disk_read: u64, cpu_time_ns: u64) -> Event {
+    ev(
+        ts,
+        S,
+        Source::Proc,
+        Some(pid),
+        Payload::ProcFootprint {
+            pid,
+            name: "python3.12".into(),
+            phys_footprint_bytes: GIB,
+            lifetime_max_phys_footprint_bytes: GIB,
+            is_traced_root: pid == 100,
+            disk_read_bytes: Some(disk_read),
+            disk_written_bytes: Some(0),
+            cpu_time_ns: Some(cpu_time_ns),
+        },
+    )
+}
+
+/// A per-core load sample of the recording `S`.
+pub fn cores(ts: u64, busy_permille: &[u16], efficiency_cores: u8) -> Event {
+    cores_in(S, Some(100), ts, busy_permille, efficiency_cores)
+}
+
+pub fn cores_in(
+    session: Uuid,
+    pid: Option<u32>,
+    ts: u64,
+    busy_permille: &[u16],
+    efficiency_cores: u8,
+) -> Event {
+    ev(
+        ts,
+        session,
+        Source::Proc,
+        pid,
+        Payload::CpuCoreSample {
+            busy_permille: busy_permille.to_vec(),
+            efficiency_cores,
         },
     )
 }

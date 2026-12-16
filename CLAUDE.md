@@ -93,7 +93,15 @@ Project: Metal/MLX observability tool for macOS Apple Silicon.
   never from the machine the TUI happens to run on in replay. `FlowSet` decides which
   recording is shown; the ambient session is never one. The model pairs events (alloc/free,
   scheduled/completed), so a live pause must keep feeding it and freeze only what is drawn;
-  a lost completion ages out after 60 s. Figures inferred rather than
+  a lost completion ages out after 60 s. Disk and CPU figures are rates derived from
+  cumulative per-process counters (`ProcFootprint.disk_read_bytes`, `cpu_time_ns`): the
+  processes of the first tick the model sees are baselines, one that appears later was
+  born since the previous tick (its counters are all its own — `uv run`'s python), a
+  counter going backwards is a reused pid, and a session without them is drawn as
+  "not recorded", never as zero. The "now" figures sum per-process rates, each over its
+  own interval; a tick ends when a process comes round again, so any probe period works.
+  A session with no traced process (ambient, post-mortem) is drawn as the machine. Disk reads are physical — a
+  page-cached load shows none. The flow view is the TUI's default; `f` shows the panels. Figures inferred rather than
   measured (buffer roles) carry a `~`; memory nothing recorded tells us about is drawn
   as unknown, never as free.
 - **Display formatting**: `smeltr_core::fmt` owns `binary_bytes` (GiB/MiB/KiB,
@@ -279,6 +287,13 @@ CBOR length-prefixed frames over a Unix socket. See
   Do not "optimise" this into syscalls: `proc_pid_rusage` and
   `proc_pidinfo(PROC_PIDTBSDINFO)` both return EPERM on root-owned
   processes, i.e. exactly the daemons worth flagging (#217).
+- `SMELTR_CPU_PERIOD_MS=<n>` — cadence of the per-core CPU load samples
+  (`CpuCoreSample`, default 2000), read by `CpuProbe::default_period()` in the
+  **daemon** process like the footprint one. One `host_processor_info` call per
+  tick. The probe runs twice: globally (ambient session, the machine at rest) and
+  once per recording, emitted under the recorded pid so a replay has the samples.
+  Efficiency cores come first in the kernel's core order (measured on an M2 Pro);
+  the payload says how many.
 - `SMELTR_FOOTPRINT_PERIOD_MS=<n>` — sampling cadence for `phys_footprint`
   over the traced process tree (default 2000, aligned with the `proc` probe).
   Read by `FootprintProbe::default_period()`, which runs inside the

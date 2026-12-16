@@ -1095,6 +1095,9 @@ mod tests {
                 phys_footprint_bytes: 1_000_000,
                 lifetime_max_phys_footprint_bytes: 1_000_000,
                 is_traced_root,
+                disk_read_bytes: None,
+                disk_written_bytes: None,
+                cpu_time_ns: None,
             },
         }
     }
