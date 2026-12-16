@@ -333,11 +333,23 @@ impl App {
         self.flow_view.zoom = self.flow_view.zoom.saturating_add(steps).clamp(min, max);
     }
 
+    /// Whether the last frame drew the flow view. Asked for is not enough:
+    /// on a terminal too small for it the panels are drawn, and the keys
+    /// and the mouse are theirs.
+    fn flow_drawn(&self) -> bool {
+        self.show_flow && self.flow_hits.is_some()
+    }
+
     /// Moves the flow view's animation on by `dt`: one step every 125 ms.
     /// Not while paused, nor once a replay has reached its end — what is
     /// drawn is frozen then, movement included.
     pub fn advance_animation(&mut self, dt: Duration) {
-        if self.paused || self.scrub.as_ref().is_some_and(|s| s.at_end()) {
+        // Nor while the daemon is gone: no event comes, so nothing is
+        // measured, and the model's clock does not move to say so.
+        let frozen = self.paused
+            || self.conn_banner().is_some()
+            || self.scrub.as_ref().is_some_and(|s| s.at_end());
+        if frozen {
             return;
         }
         let dt = u64::try_from(dt.as_micros()).unwrap_or(u64::MAX);
@@ -348,7 +360,7 @@ impl App {
     /// Whether the terminal should send mouse events: only the flow view
     /// has anything to click, and `m` turns it off there too.
     pub fn wants_mouse(&self) -> bool {
-        self.show_flow && self.mouse_captured
+        self.flow_drawn() && self.mouse_captured
     }
 
     /// A click selects what the last frame drew under it (or lets go of the
@@ -416,11 +428,11 @@ impl App {
                 self.apply_seek(|s| s.seek_to_ns(u64::MAX));
             }
             // Esc lets go of a selection first; with none it quits.
-            KeyCode::Esc if self.show_flow && self.flow_selected.is_some() => {
+            KeyCode::Esc if self.flow_drawn() && self.flow_selected.is_some() => {
                 self.flow_selected = None;
             }
-            KeyCode::Tab if self.show_flow => self.select_next(true),
-            KeyCode::BackTab if self.show_flow => self.select_next(false),
+            KeyCode::Tab if self.flow_drawn() => self.select_next(true),
+            KeyCode::BackTab if self.flow_drawn() => self.select_next(false),
             KeyCode::Char('q') | KeyCode::Esc => self.quit_requested = true,
             // The filter prompt lives in the notices panel: leave the flow
             // view so that what is typed can be seen.
@@ -438,7 +450,7 @@ impl App {
             // Clears the classic panels' counters, from the panels only: a
             // model of paired events cannot restart mid-run, so in the flow
             // view the key would wipe figures the user is not looking at.
-            KeyCode::Char('r') if !self.show_flow => self.state = UiState::default(),
+            KeyCode::Char('r') if !self.flow_drawn() => self.state = UiState::default(),
             // The flow view and the models view both take the whole area
             // under the header: asking for one leaves the other.
             KeyCode::Char('f') => {
@@ -451,7 +463,9 @@ impl App {
             KeyCode::Char('m') => {
                 self.mouse_captured = !self.mouse_captured;
                 self.status = Some(
-                    if self.mouse_captured {
+                    if self.mouse_captured && !self.flow_drawn() {
+                        "mouse on — in the flow view (f)"
+                    } else if self.mouse_captured {
                         "mouse on"
                     } else {
                         "mouse off — the terminal selects text again (m: back on)"
@@ -460,6 +474,8 @@ impl App {
                 );
             }
             KeyCode::Char('n') if self.show_flow => {
+                // A selection names something of the recording left behind.
+                self.flow_selected = None;
                 self.flow.cycle();
                 if let Some(frozen) = self.flow_frozen.as_mut() {
                     frozen.cycle();
@@ -622,6 +638,7 @@ mod tests {
     fn r_in_the_flow_view_leaves_the_panel_counters_alone() {
         let mut app = App::new("live");
         app.ingest_live(&mk_mark_event(1, "a"));
+        draw(&mut app, 130, 34);
         let before = app.state.events_total;
         assert!(before > 0);
         app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
@@ -685,7 +702,13 @@ mod tests {
         let mut app = selection_app();
         assert!(app.flow_selected.is_none());
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.flow_selected, Some(Target::Tile(1)));
+        assert_eq!(
+            app.flow_selected,
+            Some(Target::Tile {
+                id: 1,
+                born_ns: flowkit::SEC
+            })
+        );
         let mut seen = vec![];
         for _ in 0..8 {
             app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
@@ -695,7 +718,13 @@ mod tests {
             seen.iter().any(|t| matches!(t, Target::Scope { .. })),
             "{seen:?}"
         );
-        assert!(seen.contains(&Target::Tile(1)), "wraps: {seen:?}");
+        assert!(
+            seen.contains(&Target::Tile {
+                id: 1,
+                born_ns: flowkit::SEC
+            }),
+            "wraps: {seen:?}"
+        );
         app.flow_selected = None;
         app.handle_key(KeyCode::BackTab, KeyModifiers::SHIFT);
         assert!(matches!(app.flow_selected, Some(Target::Scope { .. })));
@@ -742,9 +771,15 @@ mod tests {
     fn a_click_selects_what_is_under_it_and_a_click_on_nothing_lets_go() {
         use crate::flow_view::Target;
         let mut app = selection_app();
-        let tile = rect_of(&app, |t| matches!(t, Target::Tile(_)));
+        let tile = rect_of(&app, |t| matches!(t, Target::Tile { .. }));
         app.handle_mouse(CLICK, tile.x + 1, tile.y + 1);
-        assert_eq!(app.flow_selected, Some(Target::Tile(1)));
+        assert_eq!(
+            app.flow_selected,
+            Some(Target::Tile {
+                id: 1,
+                born_ns: flowkit::SEC
+            })
+        );
         let scope = rect_of(&app, |t| matches!(t, Target::Scope { .. }));
         app.handle_mouse(CLICK, scope.x, scope.y);
         assert!(matches!(app.flow_selected, Some(Target::Scope { .. })));
@@ -775,10 +810,10 @@ mod tests {
         use crate::flow_view::Target;
         // The terminal shrank: where the tile was is now something else.
         let mut app = selection_app();
-        let tile = rect_of(&app, |t| matches!(t, Target::Tile(_)));
+        let tile = rect_of(&app, |t| matches!(t, Target::Tile { .. }));
         draw(&mut app, 70, 16); // lanes only: no memory bar
         app.handle_mouse(CLICK, tile.x + 1, tile.y + 1);
-        assert!(!matches!(app.flow_selected, Some(Target::Tile(_))));
+        assert!(!matches!(app.flow_selected, Some(Target::Tile { .. })));
         // And in the panels the mouse does nothing at all, even before the
         // next frame is drawn.
         let mut app = selection_app();
@@ -801,7 +836,7 @@ mod tests {
             Some("mouse off — the terminal selects text again (m: back on)")
         );
         // Released: a click that still reaches us selects nothing.
-        let tile = rect_of(&app, |t| matches!(t, crate::flow_view::Target::Tile(_)));
+        let tile = rect_of(&app, |t| matches!(t, crate::flow_view::Target::Tile { .. }));
         app.handle_mouse(CLICK, tile.x, tile.y);
         assert!(app.flow_selected.is_none());
         app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
@@ -835,6 +870,56 @@ mod tests {
         app.handle_key(KeyCode::End, KeyModifiers::NONE);
         app.advance_animation(Duration::from_secs(1));
         assert_eq!(app.flow_view.phase, 0);
+    }
+
+    #[test]
+    fn on_a_terminal_too_small_for_the_flow_view_the_panels_keep_their_keys() {
+        // The flow view is asked for but the panels are what is drawn:
+        // their keys must work, and the mouse stays the terminal's.
+        let mut app = selection_app();
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.flow_selected.is_some());
+        draw(&mut app, 58, 20);
+        assert!(app.show_flow && !app.wants_mouse());
+        let focus = app.focus;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.focus != focus);
+        // Esc is not swallowed by a selection nobody can see.
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.quit_requested);
+        let mut app = selection_app();
+        draw(&mut app, 58, 20);
+        assert!(app.state.events_total > 0);
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(app.state.events_total, 0);
+    }
+
+    #[test]
+    fn following_another_recording_lets_go_of_the_selection() {
+        let mut app = selection_app();
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.flow_selected.is_some());
+        app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(app.flow_selected.is_none());
+    }
+
+    #[test]
+    fn nothing_moves_while_the_daemon_is_gone() {
+        let (tx, rx) =
+            tokio::sync::watch::channel(smeltr_daemon::client::ConnState::Reconnecting {
+                attempt: 1,
+            });
+        let mut app = App::new("live");
+        app.set_conn_watch(rx);
+        app.advance_animation(Duration::from_secs(5));
+        assert_eq!(
+            app.flow_view.phase, 0,
+            "no events, no measurement, no movement"
+        );
+        tx.send(smeltr_daemon::client::ConnState::Connected)
+            .unwrap();
+        app.advance_animation(Duration::from_secs(1));
+        assert_eq!(app.flow_view.phase, 8);
     }
 
     #[test]

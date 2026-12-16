@@ -126,7 +126,7 @@ the connection is back.
 
 The TUI opens on the flow view in both modes; `f` switches to the classic panels and
 back. On a terminal smaller than 60x15 the panels are shown instead, with a notice. The flow view and the Models view (`M`) replace each other; leaving the Models view returns to the view you were on. `/` leaves the flow view,
-since the filter prompt lives in the notices panel: applying a filter stays on the panels, `Esc` returns to the flow view. `r` resets the panels' counters from the panels only. In live mode `Space` freezes what is
+since the filter prompt lives in the notices panel: `Esc` cancels the prompt and returns to the flow view; a filter applied with `Enter` stays on the panels, where its effect shows (`f` goes back). `r` resets the panels' counters from the panels only. In live mode `Space` freezes what is
 drawn while the flow model keeps up underneath, so resuming shows the present state. It follows one traced process — in live mode the most recently started
 `smeltr record`; when several recordings are kept, `n` follows the next one. When a
 recording ends, its final state stays on screen until another starts.
@@ -136,9 +136,9 @@ Keys and mouse in the flow view:
 | Key | Mouse | What it does |
 |---|---|---|
 | `+` / `-` / `0` | wheel over the lanes | Zoom the lanes' time axis: live, from the last 15 s to the last 30 min (2 min by default); replay, the whole session halved per step around the cursor, down to 5 s. `0` resets. |
-| `Tab` / `Shift-Tab` | click | Select the next / previous thing on screen — a buffer tile, a region of the memory bar, a scope. It is drawn reversed and the step card describes it: size, role and age of a buffer; start, end and length of a scope. |
+| `Tab` / `Shift-Tab` | click | Select the next / previous thing on screen — a buffer tile, a region of the memory bar, a scope (where many short scopes share a column, the one drawn there). It is drawn reversed and the step card describes it: size, role and age of a buffer; start, end and length of a scope. |
 | `Esc` | click on nothing | Let go of the selection (`Esc` with nothing selected quits). |
-| `m` | | Give the mouse back to the terminal, to select and copy text; `m` again takes it. The panels never take the mouse. |
+| `m` | | Give the mouse back to the terminal, to select and copy text; `m` again takes it. The panels never take the mouse, including when they stand in for the flow view on a terminal too small for it. |
 
 ```
 flow · live · 88cdc564 · f: panels

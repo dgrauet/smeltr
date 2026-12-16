@@ -213,12 +213,13 @@ pub(crate) fn absent_reason(model: &FlowModel) -> &'static str {
 
 /// The kernel with the most GPU time and its share of all of it, in percent.
 fn top_kernel(ui: &UiState) -> Option<(String, u64)> {
-    let total: u128 = ui
-        .top_hot_kernels(usize::MAX)
+    // One pass: this runs on every frame, over a few thousand samples.
+    let kernels = ui.top_hot_kernels(usize::MAX);
+    let total: u128 = kernels
         .iter()
         .map(|(_, gpu_ns, _)| u128::from(*gpu_ns))
         .sum();
-    let (name, gpu_ns, _) = ui.top_hot_kernels(1).into_iter().next()?;
+    let (name, gpu_ns, _) = kernels.into_iter().next()?;
     if total == 0 {
         return None;
     }
@@ -312,6 +313,23 @@ pub fn render_flow(
 
     let mut memory = model.memory();
     let mut y = body.y;
+    let top_kernel = top_kernel(ui);
+    // The instant shown: in replay the cursor, which the last event played
+    // may be seconds short of.
+    let now_ns = match ctx.replay {
+        Some((position_ns, _)) => model
+            .span_ns()
+            .map_or(0, |(first, _)| first)
+            .saturating_add(position_ns)
+            .min(
+                ctx.whole
+                    .and_then(FlowSet::followed)
+                    .unwrap_or(model)
+                    .now_ns(),
+            )
+            .max(model.now_ns()),
+        None => model.now_ns(),
+    };
     // The ambient session and post-mortems hold machine samples only: show
     // the machine, not a traced process of 0 B.
     let machine_only = !model.traced();
@@ -401,7 +419,7 @@ pub fn render_flow(
             frame,
             Rect::new(area.x + cpu_width, y, area.width - cpu_width, GPU_BOX_ROWS),
             &model.gpu(),
-            top_kernel(ui),
+            top_kernel.clone(),
             palette,
         );
         if live && model.gpu().in_flight > 0 {
@@ -429,7 +447,7 @@ pub fn render_flow(
         },
     );
     let step = if let Some(target) = ctx.selected {
-        detail_line(&memory, whole.unwrap_or(model), target, width)
+        detail_line(&memory, whole.unwrap_or(model), now_ns, target, width)
     } else if machine_only {
         truncate(
             "▸ no traced process — this session holds machine samples only",
@@ -438,8 +456,8 @@ pub fn render_flow(
     } else {
         lanes::step_line(
             &model.step(),
-            model.now_ns(),
-            top_kernel(ui).as_ref(),
+            now_ns,
+            top_kernel.as_ref(),
             memory.cache_bytes,
             width,
         )

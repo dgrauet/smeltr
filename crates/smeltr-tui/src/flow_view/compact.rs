@@ -36,7 +36,13 @@ pub(super) fn render(
     // One label for both rows: this is the machine now, the lanes below
     // are the same things over time.
     frame.render_widget(Paragraph::new("now"), Rect::new(area.x, area.y, GUTTER, 1));
-    let text = figures(memory);
+    // The figures whole, or only the budget share, rather than cut short.
+    let full = figures(memory);
+    let fits = |t: &str| t.chars().count() as u16 + 2 <= room - BAR_MIN_CELLS;
+    let text = match full.split_once(" — ") {
+        Some((_, budget)) if !fits(&full) => budget.to_string(),
+        _ => full,
+    };
     let text_cells = (text.chars().count() as u16 + 2).min(room - BAR_MIN_CELLS);
     let bar = Rect::new(area.x + GUTTER, area.y, room - text_cells, 1);
     if memory.scale != Scale::Unknown && memory.scale_bytes > 0 {
@@ -59,7 +65,25 @@ pub(super) fn render(
         ),
     );
 
-    // Now: what each box would say, in the boxes' own words.
+    // Now: what each box would say, in the boxes' own words — said more
+    // briefly, a whole part at a time, until the row holds it all.
+    let line = (0..=3)
+        .map(|brevity| now_spans(model, palette, brevity))
+        .find(|spans| cells(spans) <= usize::from(room))
+        .unwrap_or_else(|| now_spans(model, palette, 3));
+    frame.render_widget(
+        Paragraph::new(Line::from(line)),
+        Rect::new(area.x + GUTTER, area.y + 1, room, 1),
+    );
+}
+
+fn cells(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
+/// The "now" row. `brevity` 1 drops the GPU's in-flight count, 2 also the
+/// SSD's verb, 3 also the per-core bars.
+fn now_spans(model: &FlowModel, palette: &Palette, brevity: u8) -> Vec<Span<'static>> {
     let absent = super::absent_reason(model);
     let dim = Style::default().fg(palette.dim());
     let separator = || Span::styled(" · ", dim);
@@ -71,21 +95,27 @@ pub(super) fn render(
         } else {
             ssd_status(&disk)
         };
+        let status = match status.strip_prefix("reading ") {
+            Some(rate) if brevity >= 2 => rate.to_string(),
+            _ => status,
+        };
         spans.push(Span::raw(format!("ssd {status}")));
         spans.push(separator());
     }
     spans.push(Span::raw("cpu "));
-    spans.extend(cpu_spans(&model.cpu(), absent, palette));
-    if model.traced() {
-        spans.push(separator());
-        spans.push(Span::raw(format!(
-            "gpu {}",
-            super::lanes::gpu_status(&model.gpu())
-        )));
+    let mut cpu = model.cpu();
+    if brevity >= 3 && cpu.process_permille.is_some() {
+        cpu.cores = None;
     }
-    let y = area.y + 1;
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)),
-        Rect::new(area.x + GUTTER, y, room, 1),
-    );
+    spans.extend(cpu_spans(&cpu, absent, palette));
+    if model.traced() {
+        let status = super::lanes::gpu_status(&model.gpu());
+        let status = match status.split_once(" · ") {
+            Some((busy, _)) if brevity >= 1 => busy.to_string(),
+            _ => status,
+        };
+        spans.push(separator());
+        spans.push(Span::raw(format!("gpu {status}")));
+    }
+    spans
 }

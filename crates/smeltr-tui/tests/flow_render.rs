@@ -1522,34 +1522,40 @@ fn hits_find_the_target_under_a_cell_and_walk_them_in_screen_order() {
         // Pushed out of order: the walk goes by row, then by column.
         targets: vec![
             (Rect::new(10, 9, 5, 1), scope("b", 2)),
-            (Rect::new(4, 2, 6, 3), Target::Tile(7)),
+            (Rect::new(4, 2, 6, 3), Target::Tile { id: 7, born_ns: 0 }),
             (Rect::new(10, 2, 2, 3), Target::Region(Region::Free)),
         ],
         lanes: Some(Rect::new(0, 6, 40, 5)),
     };
-    assert_eq!(hits.at(4, 2), Some(&Target::Tile(7)));
-    assert_eq!(hits.at(9, 4), Some(&Target::Tile(7)));
+    assert_eq!(hits.at(4, 2), Some(&Target::Tile { id: 7, born_ns: 0 }));
+    assert_eq!(hits.at(9, 4), Some(&Target::Tile { id: 7, born_ns: 0 }));
     assert_eq!(hits.at(10, 4), Some(&Target::Region(Region::Free)));
     assert_eq!(hits.at(9, 5), None);
     assert_eq!(hits.at(14, 9), Some(&scope("b", 2)));
     assert_eq!(hits.at(15, 9), None);
     let free = Target::Region(Region::Free);
-    assert_eq!(hits.next(None, true), Some(&Target::Tile(7)));
-    assert_eq!(hits.next(Some(&Target::Tile(7)), true), Some(&free));
+    assert_eq!(
+        hits.next(None, true),
+        Some(&Target::Tile { id: 7, born_ns: 0 })
+    );
+    assert_eq!(
+        hits.next(Some(&Target::Tile { id: 7, born_ns: 0 }), true),
+        Some(&free)
+    );
     assert_eq!(hits.next(Some(&free), true), Some(&scope("b", 2)));
     assert_eq!(
         hits.next(Some(&scope("b", 2)), true),
-        Some(&Target::Tile(7))
+        Some(&Target::Tile { id: 7, born_ns: 0 })
     );
     assert_eq!(hits.next(None, false), Some(&scope("b", 2)));
     assert_eq!(
-        hits.next(Some(&Target::Tile(7)), false),
+        hits.next(Some(&Target::Tile { id: 7, born_ns: 0 }), false),
         Some(&scope("b", 2))
     );
     // Something no longer on screen: start over.
     assert_eq!(
-        hits.next(Some(&Target::Tile(99)), true),
-        Some(&Target::Tile(7))
+        hits.next(Some(&Target::Tile { id: 99, born_ns: 0 }), true),
+        Some(&Target::Tile { id: 7, born_ns: 0 })
     );
     assert_eq!(Hits::default().next(None, true), None);
 }
@@ -1609,9 +1615,15 @@ fn the_selected_tile_is_drawn_reversed_and_described() {
     let (rect, tile) = hits
         .targets
         .iter()
-        .find(|(_, t)| matches!(t, Target::Tile(_)))
+        .find(|(_, t)| matches!(t, Target::Tile { .. }))
         .unwrap();
-    assert_eq!(tile, &Target::Tile(1));
+    assert_eq!(
+        tile,
+        &Target::Tile {
+            id: 1,
+            born_ns: SEC
+        }
+    );
     let (_, buf) = flow_hits(130, 30, &set, selecting(tile, ctx_replay()));
     let reversed = |b: &Buffer, x, y| b[(x, y)].modifier.contains(Modifier::REVERSED);
     assert!(reversed(&buf, rect.x, rect.y));
@@ -1717,7 +1729,16 @@ fn a_selection_that_is_gone_says_so() {
     events.push(free(150 * SEC, 1));
     events.sort_by_key(|e| e.ts_mono_ns);
     let set = replay_of(&events);
-    assert_eq!(detail(&set, &Target::Tile(1)), "▸ buffer freed");
+    assert_eq!(
+        detail(
+            &set,
+            &Target::Tile {
+                id: 1,
+                born_ns: SEC
+            }
+        ),
+        "▸ buffer freed"
+    );
     assert_eq!(detail(&set, &scope("gone", 5)), "▸ scope no longer in view");
     // A region the bar no longer has reads as empty, not as stale figures.
     assert_eq!(
@@ -1931,7 +1952,15 @@ fn the_compact_bar_is_the_same_bar_and_can_be_selected() {
     assert!(width >= 20, "{bar:?}");
     assert!(bar.iter().all(|(r, _)| r.height == 1 && r.y == bar[0].0.y));
     // 512 MiB of 32 GiB: at least one cell is the buffer's.
-    let (rect, tile) = bar.iter().find(|(_, t)| *t == Target::Tile(1)).unwrap();
+    let (rect, tile) = bar
+        .iter()
+        .find(|(_, t)| {
+            *t == Target::Tile {
+                id: 1,
+                born_ns: SEC,
+            }
+        })
+        .unwrap();
     assert_eq!(buf[(rect.x, rect.y)].symbol(), " ");
     let (_, buf) = flow_hits(96, 24, &set, selecting(tile, ctx_replay()));
     assert!(buf[(rect.x, rect.y)].modifier.contains(Modifier::REVERSED));
@@ -1963,4 +1992,139 @@ fn the_compact_layout_never_panics_across_sizes_and_states() {
             }
         }
     }
+}
+
+// ---- findings of the step-3 review ----------------------------------------
+
+fn tile(id: u64, born_ns: u64) -> Target {
+    Target::Tile { id, born_ns }
+}
+
+#[test]
+fn in_a_replay_the_detail_is_told_at_the_cursor_not_at_the_end() {
+    // The app always passes the whole session for the lanes: ages must
+    // still be counted from the scrub position.
+    let events = vec![
+        started(0, S, Some(100)),
+        alloc(SEC, 1, 512 * MIB),
+        devmem(2 * SEC, 512 * MIB, 24 * GIB),
+        entered(3 * SEC, 9, None, "denoise"),
+        returned(40 * SEC, 9),
+        mark(60 * SEC, "end"),
+    ];
+    let played: Vec<Event> = events
+        .iter()
+        .filter(|e| e.ts_mono_ns <= 10 * SEC)
+        .cloned()
+        .collect();
+    let whole = replay_of(&events);
+    let set = replay_of(&played);
+    let card = |selected: Option<Target>| {
+        let ctx = FlowCtx {
+            mode_label: "replay",
+            replay: Some((10 * SEC, 60 * SEC)),
+            whole: Some(&whole),
+            selected: selected.as_ref(),
+            ..FlowCtx::default()
+        };
+        step_row(&flow_hits(130, 30, &set, ctx).1)
+    };
+    assert_eq!(
+        card(Some(tile(1, SEC))),
+        "▸ buffer · 512.0 MiB · working~ · allocated 9 s ago"
+    );
+    // The scope ends at 40 s in the whole session: at 10 s it is running.
+    assert_eq!(
+        card(Some(scope("denoise", 3 * SEC))),
+        "▸ denoise · since 00:03 · running for 7 s"
+    );
+    // And with nothing selected the step card counts to the cursor too,
+    // not to the last event before it (4 s here).
+    assert_eq!(card(None), "▸ denoise · 7 s");
+}
+
+#[test]
+fn a_reused_buffer_address_is_not_the_buffer_that_was_selected() {
+    // Metal recycles addresses: the id alone would describe the newcomer.
+    let mut events = one_buffer();
+    events.push(free(150 * SEC, 1));
+    events.push(alloc(151 * SEC, 1, 64 * MIB));
+    events.sort_by_key(|e| e.ts_mono_ns);
+    let set = replay_of(&events);
+    assert_eq!(detail(&set, &tile(1, SEC)), "▸ buffer freed");
+    assert!(detail(&set, &tile(1, 151 * SEC)).starts_with("▸ buffer · 64.0 MiB"));
+}
+
+#[test]
+fn scopes_too_many_for_the_columns_give_one_target_per_column() {
+    // A module-only session: thousands of millisecond scopes. Tab must not
+    // need one press per scope, and what is selected is what is drawn.
+    let mut events = vec![mark(0, "start")];
+    for i in 0..600u64 {
+        events.push(entered(i * SEC / 10, i + 1, None, &format!("m{i}")));
+        events.push(returned(i * SEC / 10 + 1_000_000, i + 1));
+    }
+    events.push(mark(60 * SEC, "end"));
+    let set = replay_of(&events);
+    let (hits, buf) = flow_hits(130, 30, &set, ctx_replay());
+    let scopes: Vec<&(Rect, Target)> = hits
+        .targets
+        .iter()
+        .filter(|(_, t)| matches!(t, Target::Scope { .. }))
+        .collect();
+    assert!(scopes.len() <= 120, "{}", scopes.len());
+    for pair in scopes.windows(2) {
+        assert!(pair[0].0.x + pair[0].0.width <= pair[1].0.x, "{pair:?}");
+    }
+    // Selecting one lights the cell it reports.
+    let (rect, target) = scopes[scopes.len() / 2];
+    assert!(!buf[(rect.x, rect.y)].modifier.contains(Modifier::REVERSED));
+    let (_, buf) = flow_hits(130, 30, &set, selecting(target, ctx_replay()));
+    assert!(buf[(rect.x, rect.y)].modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn the_compact_rows_fit_a_busy_twelve_core_machine_at_every_width() {
+    let mut events = vec![
+        started(0, S, Some(100)),
+        alloc(SEC, 1, 20 * GIB),
+        devmem(SEC + 1, 20 * GIB, 24 * GIB),
+        footprint_io(SEC + 2, 100, 0, 0),
+        footprint_io(3 * SEC, 100, 2400 * MIB, 6 * SEC),
+        cores(3 * SEC + 1, &[900; 12], 4),
+        committed(3 * SEC + 2, 1),
+        scheduled(3 * SEC + 3, 1),
+        committed(3 * SEC + 4, 2),
+        scheduled(3 * SEC + 5, 2),
+        mark(3 * SEC + SEC / 2, "now"),
+    ];
+    events.insert(1, cores(SEC, &[900; 12], 4));
+    let set = FlowSet::rebuild(FollowMode::Live, Some(machine(32 * GIB)), &events);
+    let ui = UiState::default();
+    for w in [80u16, 84, 90, 99] {
+        let out = dump(&flow(w, 24, &set, &ui, ctx_live()).1);
+        let mut rows = out.lines().skip_while(|l| !l.starts_with("now"));
+        let (memory, now) = (
+            rows.next().unwrap().trim_end(),
+            rows.next().unwrap().trim_end(),
+        );
+        // Every figure is whole: nothing is cut mid-word at the edge.
+        assert!(memory.ends_with("% of GPU budget"), "{w}: {memory:?}");
+        assert!(
+            now.contains("ssd ") && now.contains("GiB/s"),
+            "{w}: {now:?}"
+        );
+        assert!(now.contains("300 %"), "{w}: {now:?}");
+        assert!(
+            now.ends_with(" %") || now.ends_with("busy") || now.ends_with("in flight"),
+            "{w}: {now:?}"
+        );
+        assert!(now.contains("gpu "), "{w}: {now:?}");
+    }
+    // With room, nothing is shortened.
+    let out = dump(&flow(99, 24, &set, &ui, ctx_live()).1);
+    assert!(
+        out.contains("ssd reading 1.17 GiB/s") || out.contains("ssd reading 1.2"),
+        "{out}"
+    );
 }

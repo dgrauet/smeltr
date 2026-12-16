@@ -36,10 +36,14 @@ impl Cell {
     fn target(self, mem: &MemoryMap) -> Target {
         match self {
             // The index comes from `mem.tiles` itself.
-            Cell::Tile(index, _) => mem
-                .tiles
-                .get(index)
-                .map_or(Target::Region(Region::Free), |t| Target::Tile(t.buffer_id)),
+            Cell::Tile(index, _) => {
+                mem.tiles
+                    .get(index)
+                    .map_or(Target::Region(Region::Free), |t| Target::Tile {
+                        id: t.buffer_id,
+                        born_ns: t.born_ns,
+                    })
+            }
             Cell::Small(role) => Target::Small(role),
             Cell::Unseen => Target::Region(Region::BeforeAttach),
             Cell::ProcessRest => Target::Region(Region::ProcessRest),

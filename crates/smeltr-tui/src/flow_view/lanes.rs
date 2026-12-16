@@ -308,6 +308,16 @@ pub(super) fn render_lanes(
         if selected == Some(&target) {
             style = style.add_modifier(Modifier::REVERSED);
         }
+        // One target per cell: a later scope takes over from where it
+        // starts, since it is the one drawn there.
+        if let Some((prev, Target::Scope { .. })) = hits.targets.last_mut() {
+            if prev.y == rows.scopes && prev.x + prev.width > x {
+                prev.width = x.saturating_sub(prev.x);
+                if prev.width == 0 {
+                    hits.targets.pop();
+                }
+            }
+        }
         hits.targets
             .push((Rect::new(x, rows.scopes, cells as u16, 1), target));
         if scope.end_ns.is_none() {

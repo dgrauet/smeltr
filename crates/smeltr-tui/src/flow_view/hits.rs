@@ -10,8 +10,13 @@ use smeltr_core::fmt::{binary_bytes, truncate};
 /// Something on screen that can be selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A buffer large enough to have its own tile, by buffer id.
-    Tile(u64),
+    /// A buffer large enough to have its own tile. Metal recycles buffer
+    /// addresses, so the id alone would come to name another buffer: the
+    /// time it was allocated makes it this one.
+    Tile {
+        id: u64,
+        born_ns: u64,
+    },
     /// The small buffers of one role, drawn as one block.
     Small(Role),
     Region(Region),
@@ -92,11 +97,21 @@ fn role_label(role: Role) -> &'static str {
 }
 
 /// The step card's line for a selected target. `mem` is the memory map as
-/// drawn; `source` is the model the lanes were drawn from.
-pub fn detail_line(mem: &MemoryMap, source: &FlowModel, target: &Target, width: usize) -> String {
-    let now_ns = source.now_ns();
+/// drawn, `source` the model the lanes were drawn from, and `now_ns` the
+/// instant shown — in replay the cursor, which `source` may be far past.
+pub fn detail_line(
+    mem: &MemoryMap,
+    source: &FlowModel,
+    now_ns: u64,
+    target: &Target,
+    width: usize,
+) -> String {
     let line = match target {
-        Target::Tile(id) => match mem.tiles.iter().find(|t| t.buffer_id == *id) {
+        Target::Tile { id, born_ns } => match mem
+            .tiles
+            .iter()
+            .find(|t| t.buffer_id == *id && t.born_ns == *born_ns)
+        {
             Some(tile) => format!(
                 "▸ buffer · {} · {} · allocated {} ago",
                 binary_bytes(tile.bytes),
@@ -155,7 +170,12 @@ pub fn detail_line(mem: &MemoryMap, source: &FlowModel, target: &Target, width: 
             let since = mmss(start_ns.saturating_sub(first));
             match found {
                 None => "▸ scope no longer in view".to_string(),
-                Some(scope) => match scope.end_ns {
+                // A scope that ends after the instant shown is still
+                // running there; one that starts after it is told whole.
+                Some(scope) => match scope
+                    .end_ns
+                    .filter(|end| *end <= now_ns || *start_ns > now_ns)
+                {
                     Some(end) => format!(
                         "▸ {name} · {since} → {} · {}",
                         mmss(end.saturating_sub(first)),
