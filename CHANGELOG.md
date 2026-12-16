@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.33.0](https://github.com/dgrauet/smeltr/compare/v0.32.0...v0.33.0) (2026-12-16)
+
+
+### Features
+
+* **tui:** disk and CPU in the flow view, now the default screen ([#335](https://github.com/dgrauet/smeltr/issues/335)) ([8741597](https://github.com/dgrauet/smeltr/commit/87415973e7fa199fc53beffd374d22aa70f6b05a))
+* **tui:** interaction and movement in the flow view ([#337](https://github.com/dgrauet/smeltr/issues/337)) ([bceacd6](https://github.com/dgrauet/smeltr/commit/bceacd6c053d5d914b0cb73ccd401480b19427d6))
+
 ## [0.32.0](https://github.com/dgrauet/smeltr/compare/v0.31.2...v0.32.0) (2026-12-14)
 
 
