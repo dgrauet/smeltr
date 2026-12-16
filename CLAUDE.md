@@ -101,7 +101,13 @@ Project: Metal/MLX observability tool for macOS Apple Silicon.
   "not recorded", never as zero. The "now" figures sum per-process rates, each over its
   own interval; a tick ends when a process comes round again, so any probe period works.
   A session with no traced process (ambient, post-mortem) is drawn as the machine. Disk reads are physical — a
-  page-cached load shows none. The flow view is the TUI's default; `f` shows the panels. Figures inferred rather than
+  page-cached load shows none. The flow view is the TUI's default; `f` shows the panels.
+  `render_flow` returns the `Hits` it drew (tiles, bar regions, scopes, the lanes' rect):
+  the app keeps them for the next Tab, click or wheel and drops them whenever a frame is
+  not the flow view — never answer a click from an older frame. Zoom, animation phase and
+  selection are app state passed in (`FlowView`, `FlowCtx.selected`), so a frame is a
+  function of the recording and of them; the model knows none of it. A link animates only
+  while something measured flows, and a pause stops the phase. Figures inferred rather than
   measured (buffer roles) carry a `~`; memory nothing recorded tells us about is drawn
   as unknown, never as free.
 - **Display formatting**: `smeltr_core::fmt` owns `binary_bytes` (GiB/MiB/KiB,

@@ -125,11 +125,20 @@ the connection is back.
 ### TUI flow view — what is in memory, what the disk, CPU and GPU are doing
 
 The TUI opens on the flow view in both modes; `f` switches to the classic panels and
-back. On a terminal smaller than 60x15 the panels are shown instead, with a notice. The flow view and the Models view (`M`) replace each other. `/` leaves the flow view,
-since the filter prompt lives in the notices panel. In live mode `Space` freezes what is
+back. On a terminal smaller than 60x15 the panels are shown instead, with a notice. The flow view and the Models view (`M`) replace each other; leaving the Models view returns to the view you were on. `/` leaves the flow view,
+since the filter prompt lives in the notices panel: applying a filter stays on the panels, `Esc` returns to the flow view. `r` resets the panels' counters from the panels only. In live mode `Space` freezes what is
 drawn while the flow model keeps up underneath, so resuming shows the present state. It follows one traced process — in live mode the most recently started
 `smeltr record`; when several recordings are kept, `n` follows the next one. When a
 recording ends, its final state stays on screen until another starts.
+
+Keys and mouse in the flow view:
+
+| Key | Mouse | What it does |
+|---|---|---|
+| `+` / `-` / `0` | wheel over the lanes | Zoom the lanes' time axis: live, from the last 15 s to the last 30 min (2 min by default); replay, the whole session halved per step around the cursor, down to 5 s. `0` resets. |
+| `Tab` / `Shift-Tab` | click | Select the next / previous thing on screen — a buffer tile, a region of the memory bar, a scope. It is drawn reversed and the step card describes it: size, role and age of a buffer; start, end and length of a scope. |
+| `Esc` | click on nothing | Let go of the selection (`Esc` with nothing selected quits). |
+| `m` | | Give the mouse back to the terminal, to select and copy text; `m` again takes it. The panels never take the mouse. |
 
 ```
 flow · live · 88cdc564 · f: panels
@@ -203,9 +212,15 @@ scopes        load───┤ denoise──────────────
   top-level scopes, over the last two minutes in live mode or the whole session in
   replay — there the lanes show the whole session, ahead of the `▾` cursor too, while
   the boxes and the step card show the scrub position. `▏` on the ruler is a mark.
-- **Step card** (last line) — the scope the program is in, the child module it entered
-  most recently, and which pass of that child this is (a module call returns before the
-  GPU runs what it built, so the pass stays shown after the call returned). No event
+- **Links** — an arrow crosses the gap between the SSD box and the memory box while the
+  traced tree reads from storage (1 MiB/s or more), and three `↓` on the GPU box's top
+  border light in turn while command buffers are in flight. Nothing moves otherwise:
+  not under the floor, not after the recording ended, not while paused.
+- **Step card** (last line) — the scope the program is in and for how long, the child module it entered
+  most recently, which pass of that child this is, where the GPU time goes, and what MLX
+  could reuse from its cache; on a narrow terminal whole parts are dropped from the end.
+  A module call returns before the GPU runs what it built, so the pass stays shown
+  after the call returned. No event
   carries a total, so none is shown. Module calls
   return before the GPU runs what they built, so without explicit `smeltr.scope(...)`
   blocks the card mostly reads `no scope open · last: <module>` and the scope lane shows
@@ -214,7 +229,9 @@ scopes        load───┤ denoise──────────────
 Sessions recorded before machine facts were kept in the metadata scale the bar to the
 GPU budget instead of the machine's RAM, and say so in the title: the bar then shows
 the buffers against the budget, and what is left is headroom. The full view needs
-100×28 under the 3-row header; from 60×12 only the lanes and the step card are drawn;
+100×28 under the 3-row header; from 80×18 the map is kept on two rows labelled `now`
+— the memory bar with its figures, then what the SSD, CPU and GPU boxes say — above the
+lanes; from 60×12 only the lanes and the step card are drawn;
 below that the classic panels stay and the header says the terminal is too small.
 
 The map, the tiles, the lanes and the measured-versus-estimated tagging are inspired by
