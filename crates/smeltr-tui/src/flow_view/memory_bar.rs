@@ -1,10 +1,11 @@
 //! The memory map: one bar for the machine's memory, a tile per large
 //! buffer, and the model files opened.
 
+use super::hits::{Hits, Region, Target};
 use super::palette::Palette;
 use crate::flow::{DiskNow, MemoryMap, OpenedFile, Role, Scale};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -29,6 +30,23 @@ enum Cell {
 impl Cell {
     fn is_buffer(self) -> bool {
         matches!(self, Cell::Tile(..) | Cell::Small(_))
+    }
+
+    /// What selecting this cell selects.
+    fn target(self, mem: &MemoryMap) -> Target {
+        match self {
+            // The index comes from `mem.tiles` itself.
+            Cell::Tile(index, _) => mem
+                .tiles
+                .get(index)
+                .map_or(Target::Region(Region::Free), |t| Target::Tile(t.buffer_id)),
+            Cell::Small(role) => Target::Small(role),
+            Cell::Unseen => Target::Region(Region::BeforeAttach),
+            Cell::ProcessRest => Target::Region(Region::ProcessRest),
+            Cell::Other => Target::Region(Region::Other),
+            Cell::Unknown => Target::Region(Region::Unknown),
+            Cell::Free => Target::Region(Region::Free),
+        }
     }
 }
 
@@ -226,6 +244,28 @@ pub fn render_memory(
     now_ns: u64,
     palette: &Palette,
 ) {
+    render_memory_with(
+        frame,
+        area,
+        mem,
+        now_ns,
+        palette,
+        None,
+        &mut Hits::default(),
+    );
+}
+
+/// `render_memory`, drawing `selected` reversed and reporting each run of
+/// cells of one target in `hits`.
+pub(super) fn render_memory_with(
+    frame: &mut Frame,
+    area: Rect,
+    mem: &MemoryMap,
+    now_ns: u64,
+    palette: &Palette,
+    selected: Option<&Target>,
+    hits: &mut Hits,
+) {
     let block = Block::default().borders(Borders::ALL).title(title(mem));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -269,8 +309,24 @@ pub fn render_memory(
         } else {
             palette.ink()
         };
+        let target = cell.target(mem);
+        let style = if selected == Some(&target) {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
         for y in bar_top..bar_top + bar_height {
-            buf[(x, y)].set_symbol(symbol).set_bg(bg).set_fg(fg);
+            buf[(x, y)]
+                .set_symbol(symbol)
+                .set_bg(bg)
+                .set_fg(fg)
+                .set_style(style);
+        }
+        match hits.targets.last_mut() {
+            Some((rect, last)) if *last == target && rect.y == bar_top => rect.width += 1,
+            _ => hits
+                .targets
+                .push((Rect::new(x, bar_top, 1, bar_height), target)),
         }
     }
 

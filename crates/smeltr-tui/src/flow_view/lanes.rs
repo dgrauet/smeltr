@@ -1,11 +1,12 @@
 //! The timeline under the map: memory, GPU occupancy and scopes over one
 //! time range, plus the GPU box and the step card.
 
+use super::hits::{Pick, Target};
 use super::palette::Palette;
 use crate::flow::{FlowModel, GpuNow, StepCard};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -165,10 +166,18 @@ pub(super) fn render_lanes(
     whole: Option<&FlowModel>,
     range: &TimeRange,
     palette: &Palette,
+    pick: Pick<'_>,
 ) {
+    let Pick { selected, hits } = pick;
     let Some(rows) = rows(area) else {
         return;
     };
+    hits.lanes = Some(Rect::new(
+        rows.memory.x,
+        area.y,
+        rows.memory.width,
+        area.height,
+    ));
     let width = rows.memory.width;
     // In replay the lanes come from the whole session, so the timeline
     // shows what lies ahead of the cursor.
@@ -289,9 +298,18 @@ pub(super) fn render_lanes(
         .collect();
     for (i, scope) in lanes.scopes.iter().enumerate() {
         let (first, last) = spans[i];
-        let style = Style::default().fg(palette.scope(i));
         let x = rows.memory.x + first;
         let cells = usize::from(last - first) + 1;
+        let target = Target::Scope {
+            name: scope.name.clone(),
+            start_ns: scope.start_ns,
+        };
+        let mut style = Style::default().fg(palette.scope(i));
+        if selected == Some(&target) {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        hits.targets
+            .push((Rect::new(x, rows.scopes, cells as u16, 1), target));
         if scope.end_ns.is_none() {
             let name = truncate(&scope.name, cells);
             let rule = "─".repeat(cells - name.chars().count());
@@ -363,7 +381,7 @@ pub(super) fn render_gpu(
 
 /// A duration as the step card says it: seconds under a minute, then a
 /// clock.
-fn elapsed(ns: u64) -> String {
+pub(super) fn elapsed(ns: u64) -> String {
     let secs = ns / 1_000_000_000;
     if secs < 60 {
         format!("{secs} s")

@@ -3,14 +3,14 @@
 
 use crate::flow::{FlowSet, FollowMode};
 use crate::flow_view::Palette;
-use crate::render::{render, FlowOverlay, Panel, RenderCtx, RenderOverlay};
+use crate::render::{render_with_hits, FlowOverlay, Panel, RenderCtx, RenderOverlay};
 use crate::state::UiState;
 use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::Terminal;
 use smeltr_core::event::Event as SmeltrEvent;
 use smeltr_core::session::MachineInfo;
@@ -39,6 +39,10 @@ pub struct App {
     came_from_flow: bool,
     /// How the user is looking at the flow view (zoom).
     pub flow_view: crate::flow_view::FlowView,
+    /// What the last frame drew where, when it drew the flow view.
+    pub(crate) flow_hits: Option<crate::flow_view::Hits>,
+    /// The tile or scope the step card describes instead of the step.
+    pub flow_selected: Option<crate::flow_view::Target>,
     /// Replay: a model of the whole session, so the lanes show what lies
     /// ahead of the scrub position.
     pub flow_whole: Option<FlowSet>,
@@ -72,6 +76,8 @@ impl App {
             show_flow: true,
             came_from_flow: false,
             flow_view: crate::flow_view::FlowView::default(),
+            flow_hits: None,
+            flow_selected: None,
             flow_whole: None,
             flow_frozen: None,
             follow_mode,
@@ -228,6 +234,17 @@ impl App {
                 }
             }
             if last_draw.elapsed() >= frame_period {
+                self.draw_frame(term)?;
+                last_draw = Instant::now();
+            }
+        }
+    }
+
+    /// Draws one frame and remembers what the flow view put where.
+    fn draw_frame<B: Backend>(&mut self, term: &mut Terminal<B>) -> std::io::Result<()> {
+        let mut hits = None;
+        {
+            {
                 let ctx = RenderCtx {
                     focus: self.focus,
                     paused: self.paused,
@@ -247,11 +264,26 @@ impl App {
                         whole: self.flow_whole.as_ref(),
                         palette: &self.palette,
                         view: self.flow_view,
+                        selected: self.flow_selected.as_ref(),
                     }),
                 };
-                term.draw(|f| render(f, &self.state, ctx, overlay))?;
-                last_draw = Instant::now();
+                term.draw(|f| hits = render_with_hits(f, &self.state, ctx, overlay))
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
+        }
+        self.flow_hits = hits;
+        Ok(())
+    }
+
+    /// Selects the next (or previous) thing the flow view drew.
+    fn select_next(&mut self, forward: bool) {
+        let next = self
+            .flow_hits
+            .as_ref()
+            .and_then(|hits| hits.next(self.flow_selected.as_ref(), forward))
+            .cloned();
+        if next.is_some() {
+            self.flow_selected = next;
         }
     }
 
@@ -308,6 +340,12 @@ impl App {
             KeyCode::End if self.scrub.is_some() => {
                 self.apply_seek(|s| s.seek_to_ns(u64::MAX));
             }
+            // Esc lets go of a selection first; with none it quits.
+            KeyCode::Esc if self.show_flow && self.flow_selected.is_some() => {
+                self.flow_selected = None;
+            }
+            KeyCode::Tab if self.show_flow => self.select_next(true),
+            KeyCode::BackTab if self.show_flow => self.select_next(false),
             KeyCode::Char('q') | KeyCode::Esc => self.quit_requested = true,
             // The filter prompt lives in the notices panel: leave the flow
             // view so that what is typed can be seen.
@@ -534,6 +572,76 @@ mod tests {
         assert_eq!(app.flow_view.zoom, 0);
     }
 
+    /// Draws one frame, as the event loop does: that is what tells the app
+    /// where things are on screen.
+    fn draw(app: &mut App, w: u16, h: u16) {
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        app.draw_frame(&mut term).unwrap();
+    }
+
+    fn selection_app() -> App {
+        use flowkit::*;
+        let mut app = replay_app_with(vec![
+            started(0, S, Some(100)),
+            alloc(SEC, 1, 512 * MIB),
+            devmem(2 * SEC, 512 * MIB, 24 * GIB),
+            entered(3 * SEC, 9, None, "denoise"),
+            mark(60 * SEC, "end"),
+        ]);
+        app.handle_key(KeyCode::End, KeyModifiers::NONE);
+        draw(&mut app, 130, 34);
+        app
+    }
+
+    #[test]
+    fn tab_walks_the_things_on_screen_and_esc_lets_go_before_quitting() {
+        use crate::flow_view::Target;
+        let mut app = selection_app();
+        assert!(app.flow_selected.is_none());
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.flow_selected, Some(Target::Tile(1)));
+        let mut seen = vec![];
+        for _ in 0..8 {
+            app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+            seen.push(app.flow_selected.clone().unwrap());
+        }
+        assert!(
+            seen.iter().any(|t| matches!(t, Target::Scope { .. })),
+            "{seen:?}"
+        );
+        assert!(seen.contains(&Target::Tile(1)), "wraps: {seen:?}");
+        app.flow_selected = None;
+        app.handle_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert!(matches!(app.flow_selected, Some(Target::Scope { .. })));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.flow_selected.is_none() && !app.quit_requested);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn tab_in_the_panels_still_moves_the_focus() {
+        let mut app = selection_app();
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        let before = app.focus;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.focus != before && app.flow_selected.is_none());
+    }
+
+    #[test]
+    fn the_app_forgets_where_things_were_when_the_flow_view_is_not_drawn() {
+        // Positions from a frame that is no longer on screen must not
+        // answer a later key or click.
+        let mut app = selection_app();
+        assert!(app.flow_hits.is_some());
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        draw(&mut app, 130, 34);
+        assert!(app.flow_hits.is_none());
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+        draw(&mut app, 50, 10); // too small for the flow view
+        assert!(app.flow_hits.is_none());
+    }
+
     #[test]
     fn f_typed_into_the_filter_is_text_not_a_toggle() {
         let mut app = App::new("live");
@@ -727,6 +835,7 @@ mod tests {
     #[test]
     fn handle_key_tab_cycles_focus() {
         let mut app = App::new("test");
+        app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE); // the panels
         let initial = app.focus;
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         assert_ne!(app.focus, initial);

@@ -2,11 +2,13 @@
 //! `crate::flow`; nothing here computes a figure of its own.
 
 mod cpu_box;
+mod hits;
 mod lanes;
 mod memory_bar;
 mod palette;
 
 pub use cpu_box::render_cpu;
+pub use hits::{detail_line, Hits, Region, Target};
 pub use lanes::ordinal;
 pub use memory_bar::{render_files, render_memory};
 pub use palette::{ColorDepth, Palette};
@@ -75,6 +77,9 @@ pub struct FlowCtx<'a> {
     /// boxes and the step card stay at that position.
     pub whole: Option<&'a FlowSet>,
     pub view: FlowView,
+    /// What the user selected, drawn reversed and described in the step
+    /// card.
+    pub selected: Option<&'a Target>,
 }
 
 fn header(set: &FlowSet, ctx: FlowCtx<'_>) -> String {
@@ -266,7 +271,8 @@ fn render_waiting(frame: &mut Frame, area: Rect, set: &FlowSet, full: bool, pale
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
 }
 
-/// too small for it: the caller then draws the classic panels.
+/// Draws the flow view and returns what it drew where. `None`: the area is
+/// too small for it, and the caller draws the classic panels.
 pub fn render_flow(
     frame: &mut Frame,
     area: Rect,
@@ -274,11 +280,12 @@ pub fn render_flow(
     ui: &UiState,
     ctx: FlowCtx<'_>,
     palette: &Palette,
-) -> bool {
+) -> Option<Hits> {
     let layout = layout_for(area.width, area.height);
     if layout == FlowLayout::TooSmall {
-        return false;
+        return None;
     }
+    let mut hits = Hits::default();
     let width = usize::from(area.width);
     let row = |y: u16, height: u16| Rect::new(area.x, y, area.width, height);
     frame.render_widget(
@@ -289,7 +296,7 @@ pub fn render_flow(
     let body = row(area.y + 1, area.height - 1);
     let Some(model) = set.followed() else {
         render_waiting(frame, body, set, layout == FlowLayout::Full, palette);
-        return true;
+        return Some(hits);
     };
 
     let mut memory = model.memory();
@@ -302,12 +309,14 @@ pub fn render_flow(
         memory = MemoryMap::machine_at_rest(machine.ram_bytes, in_use);
     }
     if layout == FlowLayout::Full && machine_only {
-        render_memory(
+        memory_bar::render_memory_with(
             frame,
             row(y, MEMORY_BOX_ROWS),
             &memory,
             model.now_ns(),
             palette,
+            ctx.selected,
+            &mut hits,
         );
         y += MEMORY_BOX_ROWS;
         render_cpu(
@@ -326,7 +335,7 @@ pub fn render_flow(
             model.files(),
             &model.disk(),
         );
-        render_memory(
+        memory_bar::render_memory_with(
             frame,
             Rect::new(
                 area.x + files_width,
@@ -337,6 +346,8 @@ pub fn render_flow(
             &memory,
             model.now_ns(),
             palette,
+            ctx.selected,
+            &mut hits,
         );
         y += MEMORY_BOX_ROWS;
         let cpu_width = area.width / 2;
@@ -357,15 +368,22 @@ pub fn render_flow(
         y += GPU_BOX_ROWS;
     }
     let step_row = area.y + area.height - 1;
+    let whole = ctx.whole.and_then(FlowSet::followed);
     lanes::render_lanes(
         frame,
         row(y, step_row - y),
         model,
-        ctx.whole.and_then(FlowSet::followed),
+        whole,
         &time_range(model, ctx),
         palette,
+        hits::Pick {
+            selected: ctx.selected,
+            hits: &mut hits,
+        },
     );
-    let step = if machine_only {
+    let step = if let Some(target) = ctx.selected {
+        detail_line(&memory, whole.unwrap_or(model), target, width)
+    } else if machine_only {
         truncate(
             "▸ no traced process — this session holds machine samples only",
             width,
@@ -380,5 +398,5 @@ pub fn render_flow(
         )
     };
     frame.render_widget(Paragraph::new(step), row(step_row, 1));
-    true
+    Some(hits)
 }
