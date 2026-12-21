@@ -12,6 +12,8 @@ tree.
 - [`migration-from-bespoke-profilers.md`](migration-from-bespoke-profilers.md)
   — moving an MLX project off a hand-rolled profiler to smeltr: API
   equivalence table, boot sequence, JSON-report replacements.
+- [`env-vars.md`](env-vars.md) — every `SMELTR_*` environment variable,
+  its default, who reads it (daemon, hook, sidecar) and why.
 - [`dogfood-findings.md`](dogfood-findings.md) — verdicts and follow-ups
   from dogfooding smeltr against real MLX workloads.
 - [`adr/`](adr/) — Architecture Decision Records.
