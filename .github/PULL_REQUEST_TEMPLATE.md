@@ -28,7 +28,7 @@ Title format: <type>(<scope>): <short description>     (e.g. feat(analyzer): new
 - [ ] Tests added/updated for the behavior change (TDD).
 - [ ] Conventional Commits used in commit messages.
 - [ ] No new `unwrap`/`expect` outside `main.rs` or tests.
-- [ ] Docs (`docs/usage.md`, `README.md`, `CLAUDE.md`) updated if user-facing behavior changed.
+- [ ] Docs (`docs/usage.md`, `README.md`, `AGENTS.md`) updated if user-facing behavior changed.
 - [ ] If the change touches the metal-hook ABI or the ring frame format, both halves rebuilt and verified end-to-end.
 
 ## Related issues
