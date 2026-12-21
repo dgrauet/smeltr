@@ -115,6 +115,49 @@ Project: Metal/MLX observability tool for macOS Apple Silicon.
   `basename`. Do not add a local copy — five had drifted, three mislabelling
   gibibytes as "GB" and one panicking on non-ASCII input.
 
+## Verifying a change
+
+A green suite written together with the code shares its assumptions: on four
+consecutive work sessions, real defects (a probe whose CPU % was always 0, user-visible
+French strings, a wrong memory scope, GPU time overestimated) passed every test and were
+found only by running smeltr for real. Before calling a change done:
+
+- **Mutation check**: break the invariant on purpose and see tests fail; for a
+  threshold, in both directions.
+- **Real run**: record a real MLX workload with the build under test and read the
+  recorded data (`query_events`, `breakdown`), not only synthetic events.
+- **Use the build under test**, not the installed `smeltr` / MCP server, which still
+  run the old binary. `smeltr record` injects the dylib **embedded in the binary**:
+  rebuild `smeltr` to test a `metal-hook/` change.
+- **An issue's framing is a hypothesis.** Reproduce the behaviour and look at the data
+  already recorded before implementing; three times out of three the reality was
+  worse than the title. Report the measured fact and the gap in the PR.
+- **A/B on GPU times**: sessions recorded before v0.28.9 under-report GPU time by
+  ~35 % (events were stamped when the ring was drained). Re-record the baseline.
+
+## Pitfalls
+
+- **Never run a destructive reproduction on `~/.smeltr`**, with either binary
+  (overwrite, delete, truncate, ENOSPC, `export_session` onto session files): use a
+  copy in a sandbox `SMELTR_HOME` with a short `SMELTR_SOCKET` (`${TMPDIR}smeltr-sbx.sock`;
+  longer paths exceed `SUN_LEN`). A real session was lost this way; there is no backup.
+- **Never start `smeltrd` by hand on the real `SMELTR_HOME`** when the LaunchAgent is
+  installed: it races launchd's KeepAlive and loops (197k failed launches once).
+  Redeploy with `cargo build --release && smeltr daemon restart`.
+- **No `Command::new("cargo")` inside tests**: a nested cargo blocks on the build lock
+  of the outer `cargo test`. Same-package binaries: `env!("CARGO_BIN_EXE_<name>")`.
+- **ARC swizzles of `new*` / `alloc*` / `copy*` methods must be `NS_RETURNS_RETAINED`**,
+  or every returned object gets a phantom retain (a 7 GB "leak" in a stage-2 run).
+- **Metal ids derived from pointers** (`cb_id`, buffer ids) are unique only within the
+  object's lifetime: never use them as a global key.
+- **`ts_wall_ns` stops while the Mac sleeps**: windows for crash / report joins come
+  from the session metadata (RFC 3339) or the event file's mtime.
+- **Replacing a binding crate**: diff `otool -L` of the old and new binaries. metal-rs
+  linked CoreGraphics implicitly; without it `MTLCreateSystemDefaultDevice` returns nil
+  on the CI runners' paravirtualized GPU (green locally, red in CI).
+- **CI tracks `stable`**: when CI breaks with no related change, compare the CI rustc
+  with the local one and `rustup update stable` to reproduce (new clippy lints).
+
 ## Build
 
 ```bash
