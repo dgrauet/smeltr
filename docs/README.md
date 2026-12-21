@@ -26,5 +26,5 @@ tree.
 ## See also
 
 - The top-level [README.md](../README.md) for an overview and quick start.
-- [CLAUDE.md](../CLAUDE.md) for working conventions and developer notes.
+- [AGENTS.md](../AGENTS.md) for working conventions and developer notes.
 - [CHANGELOG.md](../CHANGELOG.md) for release history.
