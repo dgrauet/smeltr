@@ -26,7 +26,7 @@ jobs:
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a  # v5.0.2
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759  # v5.0.3
         with:
           # Mint a short-lived token from the release GitHub App (not the default
           # GITHUB_TOKEN) so the release PR triggers CI/relock workflows. Pushes
