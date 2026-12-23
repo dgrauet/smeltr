@@ -76,6 +76,7 @@ fn user_scope_appears_as_qualname_in_breakdown_tree() {
                 status: 4,
                 error_code: None,
                 error_domain: None,
+                error_message: None,
                 in_flight_ns: 1_000_000,
             },
         ),

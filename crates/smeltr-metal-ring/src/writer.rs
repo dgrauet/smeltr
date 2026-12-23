@@ -193,6 +193,7 @@ impl RingWriter {
         status: u32,
         error_code: Option<i64>,
         domain: Option<&str>,
+        message: Option<&str>,
         in_flight_ns: u64,
     ) -> Result<(), RingError> {
         let mut p = Vec::with_capacity(64);
@@ -202,6 +203,7 @@ impl RingWriter {
         push_i32(&mut p, if error_code.is_some() { 1 } else { 0 });
         push_i64(&mut p, error_code.unwrap_or(0));
         push_label(&mut p, domain);
+        push_label(&mut p, message);
         push_u64(&mut p, in_flight_ns);
         self.write_frame(kind::CB_COMPLETED, ts, &p)
     }

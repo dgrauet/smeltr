@@ -101,6 +101,7 @@ fn queue_pressure_fires_on_no_crash_high_depth() {
             status: 4,
             error_code: None,
             error_domain: None,
+            error_message: None,
             in_flight_ns: 1_500_000_000,
         },
     });
@@ -151,6 +152,7 @@ fn queue_pressure_silent_on_modest_workload() {
                         status: 4,
                         error_code: None,
                         error_domain: None,
+                        error_message: None,
                         in_flight_ns: 100_000_000,
                     },
                 },
@@ -203,6 +205,7 @@ fn queue_pressure_defers_to_queue_depth_on_crash() {
             status: 4,
             error_code: Some(14),
             error_domain: Some("IOGPU".into()),
+            error_message: None,
             in_flight_ns: 1_500_000_000,
         },
     });

@@ -252,14 +252,16 @@ void smeltr_write_cb_scheduled(smeltr_ring_t *r, uint64_t ts,
 void smeltr_write_cb_completed(smeltr_ring_t *r, uint64_t ts,
     uint64_t cb_id, uint64_t queue_id, uint32_t status,
     int32_t error_code_present, int64_t error_code,
-    const char *domain, uint64_t in_flight_ns)
+    const char *domain, const char *message, uint64_t in_flight_ns)
 {
-    uint8_t buf[256]; size_t off = 0;
+    /* 36 bytes of fixed fields + two labels of at most 4 + 192 bytes. */
+    uint8_t buf[512]; size_t off = 0;
     BUF_PUSH_U64(buf, off, cb_id); BUF_PUSH_U64(buf, off, queue_id);
     BUF_PUSH_U32(buf, off, status);
     BUF_PUSH_I32(buf, off, error_code_present);
     BUF_PUSH_I64(buf, off, error_code);
     push_label(buf, &off, domain);
+    push_label(buf, &off, message);
     BUF_PUSH_U64(buf, off, in_flight_ns);
     write_frame(r, SMELTR_KIND_CB_COMPLETED, ts, buf, off);
 }

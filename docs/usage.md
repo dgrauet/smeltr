@@ -531,6 +531,18 @@ response (`scope_deltas`, `op_deltas`, `scopes_only_in_a`,
 All times in seconds; deltas show the sign (`+` slower, `-` faster)
 and percentage (`(n/a)` when the baseline is zero).
 
+### GPU errors
+
+When a command buffer fails, `smeltr analyze` names the reason the driver
+gives in the error text (`MetalCbCompleted.error_message`), not only the
+public Metal code: when macOS stops a job that keeps the display waiting,
+the public code is 1, "internal", and only the text says
+`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`. That watchdog,
+timeouts and out-of-memory errors are root causes; buffers that failed only
+because another one did (`InnocentVictim`, `SubmissionsIgnored`) are not.
+Sessions recorded before this field existed fall back to the name of the
+public code.
+
 ### Memory tracking
 
 Per-scope GPU memory usage helps debug

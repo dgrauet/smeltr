@@ -23,6 +23,7 @@ pub fn frame_to_payload(f: DecodedFrame) -> Payload {
             status,
             error_code,
             error_domain,
+            error_message,
             in_flight_ns,
         } => Payload::MetalCbCompleted {
             cb_id,
@@ -30,6 +31,7 @@ pub fn frame_to_payload(f: DecodedFrame) -> Payload {
             status,
             error_code,
             error_domain,
+            error_message,
             in_flight_ns,
         },
         DecodedFrame::CbWarning {
@@ -134,6 +136,7 @@ mod tests {
             status: 5,
             error_code: Some(0x0e),
             error_domain: Some("MTLCommandBufferErrorDomain".into()),
+            error_message: None,
             in_flight_ns: 1000,
         });
         assert!(matches!(

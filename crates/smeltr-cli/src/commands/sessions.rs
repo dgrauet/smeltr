@@ -164,13 +164,18 @@ fn print_session(
                 status,
                 error_code,
                 error_domain,
+                error_message,
                 in_flight_ns,
             } => {
                 format!(
-                    "MetalCbCompleted cb_id=0x{cb_id:x} queue_id={queue_id} status={status} error_code={} domain={} in_flight={}ms",
+                    "MetalCbCompleted cb_id=0x{cb_id:x} queue_id={queue_id} status={status} error_code={} domain={} in_flight={}ms{}",
                     error_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
                     error_domain.as_deref().unwrap_or("-"),
-                    in_flight_ns / 1_000_000
+                    in_flight_ns / 1_000_000,
+                    error_message
+                        .as_deref()
+                        .map(|m| format!(" message={m:?}"))
+                        .unwrap_or_default()
                 )
             }
             smeltr_core::event::Payload::MetalCbWarning {

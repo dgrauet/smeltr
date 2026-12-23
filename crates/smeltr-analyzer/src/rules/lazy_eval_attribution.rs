@@ -234,6 +234,7 @@ mod tests {
                     status: 4,
                     error_code: None,
                     error_domain: None,
+                    error_message: None,
                     in_flight_ns: gpu_ns,
                 },
             ),

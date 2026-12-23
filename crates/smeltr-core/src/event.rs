@@ -212,6 +212,11 @@ pub enum Payload {
         status: u32,
         error_code: Option<i64>,
         error_domain: Option<String>,
+        /// `NSError.localizedDescription`. The only place the driver's own
+        /// reason appears (`(0000000e:kIOGPU…ImpactingInteractivity)`): the
+        /// public error code reports the GPU watchdog as a plain "internal".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
         in_flight_ns: u64,
     },
     MetalCbWarning {
@@ -631,6 +636,7 @@ mod tests {
                 status: 4,
                 error_code: Some(0x0e),
                 error_domain: Some("MTLCommandBufferErrorDomain".into()),
+                error_message: None,
                 in_flight_ns: 10_270_000_000,
             },
             Source::MetalHook,

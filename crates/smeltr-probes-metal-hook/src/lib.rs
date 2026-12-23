@@ -176,7 +176,7 @@ mod tests {
             w.write_cb_committed(1, 0x42, 0xa1, 3, Some("eval"))
                 .unwrap();
             w.write_cb_scheduled(2, 0x42, 0xa1).unwrap();
-            w.write_cb_completed(3, 0x42, 0xa1, 4, None, None, 1_000_000)
+            w.write_cb_completed(3, 0x42, 0xa1, 4, None, None, None, 1_000_000)
                 .unwrap();
         }
         let sink: Arc<CapturingSink> = Arc::default();
@@ -208,7 +208,7 @@ mod tests {
             let mut w = create_ring(&path, 1 << 16).unwrap();
             w.write_cb_committed(1_000, 0x42, 0xa1, 1, None).unwrap();
             w.write_cb_scheduled(2_000, 0x42, 0xa1).unwrap();
-            w.write_cb_completed(9_000, 0x42, 0xa1, 4, None, None, 7_000)
+            w.write_cb_completed(9_000, 0x42, 0xa1, 4, None, None, None, 7_000)
                 .unwrap();
         }
         let sink: Arc<CapturingSink> = Arc::default();

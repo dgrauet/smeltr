@@ -23,7 +23,8 @@ void smeltr_write_cb_scheduled(smeltr_ring_t *r, uint64_t ts,
 void smeltr_write_cb_completed(smeltr_ring_t *r, uint64_t ts,
     uint64_t cb_id, uint64_t queue_id, uint32_t status,
     int32_t error_code_present, int64_t error_code,
-    const char *domain /* nullable */, uint64_t in_flight_ns);
+    const char *domain /* nullable */, const char *message /* nullable */,
+    uint64_t in_flight_ns);
 void smeltr_write_cb_warning(smeltr_ring_t *r, uint64_t ts,
     uint64_t cb_id, uint64_t queue_id, uint64_t elapsed_ns);
 void smeltr_write_heap_alloc(smeltr_ring_t *r, uint64_t ts,

@@ -2,6 +2,9 @@ use smeltr_metal_ring::{create_ring, open_for_read, DecodedFrame, DecodedOpSampl
 use std::path::PathBuf;
 use tempfile::tempdir;
 
+const WATCHDOG: &str =
+    "Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)";
+
 fn tmp_ring(dir: &std::path::Path) -> PathBuf {
     dir.join("ring.bin")
 }
@@ -16,8 +19,17 @@ fn writer_then_reader_recovers_cb_lifecycle() {
         w.write_cb_committed(1_000, 0x42, 0xa1, 3, Some("eval"))
             .unwrap();
         w.write_cb_scheduled(1_010, 0x42, 0xa1).unwrap();
-        w.write_cb_completed(1_037, 0x42, 0xa1, 4, None, None, 10_270_000_000)
-            .unwrap();
+        w.write_cb_completed(
+            1_037,
+            0x42,
+            0xa1,
+            5,
+            Some(1),
+            Some("MTLCommandBufferErrorDomain"),
+            Some(WATCHDOG),
+            10_270_000_000,
+        )
+        .unwrap();
     }
 
     let mut r = open_for_read(&path).unwrap();
@@ -36,15 +48,18 @@ fn writer_then_reader_recovers_cb_lifecycle() {
         }
     ));
     let e3 = r.next().unwrap().unwrap();
-    assert!(matches!(
+    assert_eq!(
         e3.frame,
         DecodedFrame::CbCompleted {
             cb_id: 0x42,
-            status: 4,
-            error_code: None,
-            ..
+            queue_id: 0xa1,
+            status: 5,
+            error_code: Some(1),
+            error_domain: Some("MTLCommandBufferErrorDomain".into()),
+            error_message: Some(WATCHDOG.into()),
+            in_flight_ns: 10_270_000_000,
         }
-    ));
+    );
     assert!(r.next().unwrap().is_none());
 }
 
