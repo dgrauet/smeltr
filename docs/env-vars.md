@@ -74,7 +74,8 @@ on the `smeltr record` invocation, unless noted otherwise.
   overflow is dropped, counted and reported as a `smeltr: sidecar dropped events` Mark;
   the Emit carries `at_uptime_raw_ns` so the daemon dates the event when it happened.
 - `SMELTR_MODULES_DISABLE=1` — the sidecar skips wrapping `mlx.nn.Module.__call__` (no
-  per-module scopes); explicit `smeltr.scope(...)` still works.
+  per-module scopes, no check of the weights the layers run with); explicit
+  `smeltr.scope(...)` still works.
 - `SMELTR_DIAGNOSTIC_REPORTS_DIR` — test override: replaces the DiagnosticReports directories
   the crash/jetsam joins scan (`crash_join::diagnostic_reports_dirs`).
 - `SMELTR_SCOPE_TOKEN` — UUID stamped by `smeltr record` into the child env. The

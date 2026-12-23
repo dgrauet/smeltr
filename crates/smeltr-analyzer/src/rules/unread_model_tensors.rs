@@ -7,6 +7,10 @@
 //! transformer blocks — leaves no other trace: no error, and no timing or
 //! memory anomaly to tell apart from a correct run.
 //!
+//! That check stops where values leave the dict: ltx-2-mlx #238 merged the
+//! file in a plain dict, then used the transformer blocks only. For those, the
+//! sidecar reports the tensors no forward pass evaluated (`LoadedTensorsUnused`).
+//!
 //! Keys are grouped by pattern, numeric path segments collapsed to `*`, so a
 //! whole missing family of layers reads as one line.
 
@@ -27,53 +31,81 @@ impl Rule for UnreadModelTensorsRule {
     }
 
     fn check(&self, events: &[Event]) -> Vec<Finding> {
-        let mut out = Vec::new();
-        for ev in events {
-            let Payload::ModelUnload {
-                path,
-                tensor_count,
-                unread_count: Some(unread),
-                unread_keys,
-                requested_path,
-                ..
-            } = &ev.payload
-            else {
-                continue;
-            };
-            if *unread == 0 {
-                continue;
-            }
-            let basename = smeltr_core::fmt::basename(requested_path.as_deref().unwrap_or(path));
-            let shown_path = match requested_path {
-                Some(requested) => format!("{requested} ({path})"),
-                None => path.clone(),
-            };
-            let of_total = tensor_count
-                .map(|total| format!(" of {total}"))
-                .unwrap_or_default();
-            let title = format!("{basename}: {unread}{of_total} loaded tensor(s) were never read");
-            out.push(
-                Finding::new(Severity::Warning, Category::ContributingFactor, title)
-                    .with_detail(detail(&shown_path, *unread, unread_keys))
-                    .with_evidence(EvidenceRef {
-                        seq: ev.seq,
-                        ts_mono_ns: ev.ts_mono_ns,
-                        description: format!("ModelUnload path={path} unread_count={unread}"),
-                    }),
-            );
-        }
-        out
+        events.iter().filter_map(finding).collect()
     }
 }
 
-fn detail(path: &str, unread: u64, keys: &[String]) -> String {
+fn finding(ev: &Event) -> Option<Finding> {
+    let (path, requested_path, total, count, keys, never, why) = match &ev.payload {
+        Payload::ModelUnload {
+            path,
+            tensor_count,
+            unread_count: Some(unread),
+            unread_keys,
+            requested_path,
+            ..
+        } => (
+            path,
+            requested_path,
+            *tensor_count,
+            *unread,
+            unread_keys,
+            "read",
+            NEVER_READ,
+        ),
+        Payload::LoadedTensorsUnused {
+            path,
+            tensor_count,
+            unused_count,
+            unused_keys,
+            requested_path,
+        } => (
+            path,
+            requested_path,
+            Some(*tensor_count),
+            *unused_count,
+            unused_keys,
+            "used",
+            NEVER_USED,
+        ),
+        _ => return None,
+    };
+    if count == 0 {
+        return None;
+    }
+    let basename = smeltr_core::fmt::basename(requested_path.as_deref().unwrap_or(path));
+    let shown_path = match requested_path {
+        Some(requested) => format!("{requested} ({path})"),
+        None => path.clone(),
+    };
+    let of_total = total.map(|t| format!(" of {t}")).unwrap_or_default();
+    let title = format!("{basename}: {count}{of_total} loaded tensor(s) were never {never}");
+    Some(
+        Finding::new(Severity::Warning, Category::ContributingFactor, title)
+            .with_detail(detail(&shown_path, why, never, count, keys))
+            .with_evidence(EvidenceRef {
+                seq: ev.seq,
+                ts_mono_ns: ev.ts_mono_ns,
+                description: format!(
+                    "{} path={path} count={count}",
+                    smeltr_core::filter::payload_kind(ev)
+                ),
+            }),
+    )
+}
+
+const NEVER_READ: &str = "The program loaded this file but never read the value of these \
+    tensors before releasing it: the loader skipped them.";
+const NEVER_USED: &str = "A model holding other tensors of this file ran, but nothing computed \
+    from these was ever evaluated, in any load of the file: they stayed in the dict the loader \
+    copied them to.";
+
+fn detail(path: &str, why: &str, never: &str, count: u64, keys: &[String]) -> String {
     let mut text = format!(
-        "The program loaded {path} but never read the value of {unread} of its tensors \
-         before releasing it: the loader skipped them. A key-mapping filter that drops \
-         part of a file (a prefix check, a renamed module) leaves no other trace — the \
-         model runs, only partly patched. Tensors that are legitimately unused (another \
-         component's weights in a shared file) also show up here.\n\nUnread keys by \
-         pattern:"
+        "{path}\n{why} A key-mapping filter that drops part of a file (a prefix check, a \
+         renamed module) leaves no other trace: the model runs, only partly patched. Tensors \
+         that are legitimately unused (another component's weights in a shared file) also show \
+         up here.\n\nKeys never {never}, by pattern:"
     );
     let patterns = group_by_pattern(keys);
     for (pattern, count) in patterns.iter().take(MAX_PATTERNS) {
@@ -84,9 +116,9 @@ fn detail(path: &str, unread: u64, keys: &[String]) -> String {
         let more = patterns.len() - MAX_PATTERNS;
         text.push_str(&format!("\n  … {more} more pattern(s), {rest} key(s)"));
     }
-    if (keys.len() as u64) < unread {
+    if (keys.len() as u64) < count {
         text.push_str(&format!(
-            "\n(patterns cover the first {} unread keys the sidecar reported)",
+            "\n(patterns cover the first {} keys the sidecar reported)",
             keys.len()
         ));
     }
@@ -115,6 +147,14 @@ fn group_by_pattern(keys: &[String]) -> Vec<(String, usize)> {
         .rev()
         .map(|depth| count_at_depth(&patterns, depth))
         .find(|groups| groups.len() <= MAX_PATTERNS)
+        // One group is only the prefix every key shares: one level deeper
+        // names something, even if it takes more lines than there are.
+        .filter(|groups| groups.len() > 1)
+        .or_else(|| {
+            (1..max_depth)
+                .map(|depth| count_at_depth(&patterns, depth))
+                .find(|groups| groups.len() > 1)
+        })
         .unwrap_or(full)
 }
 
@@ -284,6 +324,29 @@ mod tests {
         assert_eq!(groups.iter().map(|(_, n)| n).sum::<usize>(), 56);
     }
 
+    /// ltx-2-mlx #238 on the real file: every key starts with `transformer.`,
+    /// more than 12 modules follow. "transformer.* ×59" would say nothing.
+    #[test]
+    fn a_prefix_shared_by_every_key_is_not_a_group() {
+        let keys: Vec<String> = (0..20)
+            .flat_map(|i| {
+                let module = format!("transformer.adaln_{i}");
+                [
+                    format!("{module}.linear.weight"),
+                    format!("{module}.linear.bias"),
+                ]
+            })
+            .collect();
+        let groups = group_by_pattern(&keys);
+        assert_eq!(groups.len(), 20, "{groups:?}");
+        assert_eq!(groups[0], ("transformer.adaln_0.*".into(), 2));
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let findings = UnreadModelTensorsRule.check(&[unload(Some(99), Some(40), &refs)]);
+        assert!(findings[0]
+            .detail
+            .contains("… 8 more pattern(s), 16 key(s)"));
+    }
+
     #[test]
     fn patterns_that_fit_keep_their_full_depth() {
         let keys: Vec<String> = ["a.b.lora_A.weight", "a.b.lora_B.weight"]
@@ -322,7 +385,7 @@ mod tests {
         assert!(
             findings[0]
                 .detail
-                .contains("patterns cover the first 1 unread keys"),
+                .contains("patterns cover the first 1 keys"),
             "{}",
             findings[0].detail
         );
@@ -338,6 +401,30 @@ mod tests {
             "{}",
             findings[0].detail
         );
+    }
+
+    /// ltx-2-mlx #238: the loader copied the file's dict, so every value
+    /// counts as read, but no forward pass used the non-block ones.
+    #[test]
+    fn tensors_no_forward_pass_used_are_reported() {
+        let findings = UnreadModelTensorsRule.check(&[ev(
+            1_000,
+            Source::PythonSidecar,
+            Payload::LoadedTensorsUnused {
+                path: "/hf/blobs/0fe1".into(),
+                tensor_count: 7355,
+                unused_count: 2,
+                unused_keys: vec!["proj_out.weight".into(), "proj_out.bias".into()],
+                requested_path: Some("/hf/snapshots/a/transformer-distilled.safetensors".into()),
+            },
+        )]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].title,
+            "transformer-distilled.safetensors: 2 of 7355 loaded tensor(s) were never used"
+        );
+        assert!(findings[0].detail.contains("proj_out.weight  ×1"));
+        assert!(!findings[0].detail.contains("never read the value"));
     }
 
     #[test]

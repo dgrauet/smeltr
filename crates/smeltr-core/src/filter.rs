@@ -112,6 +112,9 @@ pub fn payload_kind(e: &Event) -> &'static str {
         Payload::MetalCbOps { .. } => "MetalCbOps",
         Payload::ModelLoad { .. } => "ModelLoad",
         Payload::ModelUnload { .. } => "ModelUnload",
+        Payload::InitialWeightsExecuted { .. } => "InitialWeightsExecuted",
+        Payload::ModuleWeightsUnused { .. } => "ModuleWeightsUnused",
+        Payload::LoadedTensorsUnused { .. } => "LoadedTensorsUnused",
     }
 }
 

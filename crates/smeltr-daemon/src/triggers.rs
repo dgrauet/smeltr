@@ -321,6 +321,7 @@ mod tests {
             status: 4,
             error_code: Some(14),
             error_domain: Some("IOGPU".into()),
+            error_message: None,
             in_flight_ns: 9_000_000_000,
         });
         assert!(matches!(
@@ -340,6 +341,7 @@ mod tests {
             status: 4,
             error_code: Some(0),
             error_domain: None,
+            error_message: None,
             in_flight_ns: 0,
         });
         assert!(classify(&ev).is_none());

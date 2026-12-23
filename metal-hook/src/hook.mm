@@ -1332,10 +1332,13 @@ static void smeltr_track_commit(id cb_obj, id queue_obj) {
                     int32_t err_present = err ? 1 : 0;
                     int64_t err_code = err ? (int64_t)err.code : 0;
                     const char *domain = err ? [err.domain UTF8String] : NULL;
+                    // The driver's reason (kIOGPU…) is only in this text: the
+                    // public code reports the GPU watchdog as "internal".
+                    const char *message = err ? [err.localizedDescription UTF8String] : NULL;
                     uint32_t status = (uint32_t)[done_cb status];
                     smeltr_write_cb_completed(g_ring, done_ts,
                         captured_cb_id, captured_q_id, status,
-                        err_present, err_code, domain, in_flight);
+                        err_present, err_code, domain, message, in_flight);
                     smeltr_emit_cb_ops_pso(done_cb, captured_cb_id,
                         smeltr_cb_gpu_window(done_cb, [done_cb commandQueue],
                                              done_ts, in_flight));

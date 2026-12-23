@@ -518,6 +518,7 @@ fn sessions_show_renders_metal_and_mlx_variants_readably() {
             status: 4,
             error_code: Some(14),
             error_domain: Some("IOGPU".into()),
+            error_message: None,
             in_flight_ns: 9_000_000_000,
         },
     })

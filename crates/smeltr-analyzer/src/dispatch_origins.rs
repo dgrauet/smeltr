@@ -200,6 +200,7 @@ mod tests {
                     status: 4,
                     error_code: None,
                     error_domain: None,
+                    error_message: None,
                     in_flight_ns: 2,
                 },
             ),
@@ -260,6 +261,7 @@ mod tests {
                             status: 4,
                             error_code: None,
                             error_domain: None,
+                            error_message: None,
                             in_flight_ns: 0,
                         },
                     ));
@@ -302,6 +304,7 @@ mod tests {
                 status: 4,
                 error_code: None,
                 error_domain: None,
+                error_message: None,
                 in_flight_ns: 0,
             },
         )

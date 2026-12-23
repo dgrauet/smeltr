@@ -129,6 +129,7 @@ mod tests {
                 status: 4,
                 error_code: None,
                 error_domain: None,
+                error_message: None,
                 in_flight_ns: 1_500_000_000,
             },
         )];
@@ -176,6 +177,7 @@ mod tests {
                     status: 4,
                     error_code: Some(14),
                     error_domain: Some("IOGPU".into()),
+                    error_message: None,
                     in_flight_ns: 1,
                 },
             ),

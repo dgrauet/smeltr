@@ -197,6 +197,7 @@ pub fn to_chrome_trace(events: &[Event], meta: &SessionMetadata) -> String {
                 status,
                 error_code,
                 error_domain,
+                error_message,
                 in_flight_ns,
                 ..
             } => {
@@ -207,6 +208,7 @@ pub fn to_chrome_trace(events: &[Event], meta: &SessionMetadata) -> String {
                         "status": status,
                         "error_code": error_code,
                         "error_domain": error_domain,
+                        "error_message": error_message,
                     });
                     // In flight (commit -> complete): pipelined buffers
                     // overlap, which only async events can show (#270).
@@ -654,6 +656,7 @@ mod tests {
                     status: 4,
                     error_code: None,
                     error_domain: None,
+                    error_message: None,
                     in_flight_ns: 5_000,
                 },
             ),
@@ -713,6 +716,7 @@ mod tests {
                     status: 4,
                     error_code: None,
                     error_domain: None,
+                    error_message: None,
                     in_flight_ns: 5_000,
                 },
             ),
@@ -764,6 +768,7 @@ mod tests {
                     status: 4,
                     error_code: None,
                     error_domain: None,
+                    error_message: None,
                     in_flight_ns: done - commit,
                 },
             ),

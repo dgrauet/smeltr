@@ -10,6 +10,7 @@ import time
 import weakref
 from typing import Any
 
+from smeltr import _weights
 from smeltr._api import _emit
 
 _decorated = False
@@ -131,7 +132,7 @@ def _emit_model_load(
     framework: str,
 ) -> str | None:
     """Emit a ModelLoad event. Returns sha8 on success, None otherwise."""
-    if not isinstance(path, (str, bytes, os.PathLike)):
+    if not isinstance(path, str | bytes | os.PathLike):
         return None
     try:
         canonical = os.path.realpath(os.fspath(path))
@@ -154,6 +155,7 @@ def _emit_model_load(
                 "framework": framework,
             }
         )
+        _weights.on_file_loaded()
         return sha8
     except Exception:
         # Observability must never break user code.
@@ -318,6 +320,8 @@ def _wrap_mlx_core_load() -> None:
                 requested = canonical = None
             if canonical:
                 result = _attach_unload_finalizer(result, canonical, sha8, requested)
+                if isinstance(result, _WeakRefableDict):
+                    _weights.track_file(result, canonical, requested, result._smeltr_reads)
         return result
 
     wrapped._smeltr_wrapped = True  # type: ignore[attr-defined]

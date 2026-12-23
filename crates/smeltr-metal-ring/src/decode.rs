@@ -30,6 +30,7 @@ pub enum DecodedFrame {
         status: u32,
         error_code: Option<i64>,
         error_domain: Option<String>,
+        error_message: Option<String>,
         in_flight_ns: u64,
     },
     CbWarning {
@@ -160,6 +161,7 @@ pub fn decode_frame(kind_val: u32, payload: &[u8]) -> Result<DecodedFrame, RingE
             status: c.read_u32()?,
             error_code: c.read_opt_i64()?,
             error_domain: c.read_label()?,
+            error_message: c.read_label()?,
             in_flight_ns: c.read_u64()?,
         },
         k if k == kind::CB_WARNING => DecodedFrame::CbWarning {

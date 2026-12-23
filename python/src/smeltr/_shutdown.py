@@ -24,6 +24,12 @@ _panic_queue: queue.Queue = queue.Queue()
 
 def _atexit_handler() -> None:
     try:
+        from smeltr import _weights
+
+        _weights.flush()
+    except Exception:
+        pass
+    try:
         from smeltr._mlx import snapshot
 
         snapshot()
@@ -39,8 +45,10 @@ def _atexit_handler() -> None:
 
 def _excepthook(exc_type, exc_value, exc_tb) -> None:
     try:
+        from smeltr import _weights
         from smeltr._api import mark
 
+        _weights.program_interrupted()
         mark(f"uncaught: {exc_type.__name__}: {exc_value}")
         from smeltr._mlx import snapshot
 
@@ -68,6 +76,12 @@ def _sigterm_handler(signum, frame) -> None:
         prev(signum, frame)
         return
     # Default disposition: flush, then terminate as the program would have.
+    try:
+        from smeltr import _weights
+
+        _weights.program_interrupted()
+    except Exception:
+        pass
     _atexit_handler()
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.raise_signal(signal.SIGTERM)
