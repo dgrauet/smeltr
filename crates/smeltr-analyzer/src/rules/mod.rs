@@ -10,6 +10,7 @@ pub mod queue_pressure;
 pub mod sidecar_absent;
 pub mod system_pressure;
 pub mod unread_model_tensors;
+pub mod weights_provenance;
 
 #[cfg(test)]
 mod test_helpers {

@@ -49,7 +49,7 @@ impl Report {
             out.push_str("ROOT CAUSE\n");
             out.push_str(&format!("  [{:?}] {}\n", rc.severity, rc.title));
             if !rc.detail.is_empty() {
-                out.push_str(&format!("    {}\n", rc.detail));
+                push_detail(&mut out, &rc.detail);
             }
             out.push('\n');
         }
@@ -60,7 +60,7 @@ impl Report {
             for f in cfs {
                 out.push_str(&format!("  [{:?}] {}\n", f.severity, f.title));
                 if !f.detail.is_empty() {
-                    out.push_str(&format!("    {}\n", f.detail));
+                    push_detail(&mut out, &f.detail);
                 }
             }
             out.push('\n');
@@ -72,7 +72,7 @@ impl Report {
             for f in timings {
                 out.push_str(&format!("  {}\n", f.title));
                 if !f.detail.is_empty() {
-                    out.push_str(&format!("    {}\n", f.detail));
+                    push_detail(&mut out, &f.detail);
                 }
             }
             out.push('\n');
@@ -84,11 +84,33 @@ impl Report {
             for f in pressures {
                 out.push_str(&format!("  [{:?}] {}\n", f.severity, f.title));
                 if !f.detail.is_empty() {
-                    out.push_str(&format!("    {}\n", f.detail));
+                    push_detail(&mut out, &f.detail);
                 }
             }
             out.push('\n');
         }
         out
+    }
+}
+/// Indents every line of a finding's detail under its title.
+fn push_detail(out: &mut String, detail: &str) {
+    for line in detail.lines() {
+        if !line.is_empty() {
+            out.push_str("    ");
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_detail;
+
+    #[test]
+    fn every_line_of_a_detail_is_indented() {
+        let mut out = String::new();
+        push_detail(&mut out, "why\n\nLayers:\n  Conv3d");
+        assert_eq!(out, "    why\n\n    Layers:\n      Conv3d\n");
     }
 }

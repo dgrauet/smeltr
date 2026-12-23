@@ -664,7 +664,7 @@ reads as one line:
 ```
 [Warning] ltx-2.3-22b-distilled-lora-384.safetensors: 56 of 3320 loaded tensor(s) were never read
   ...
-  Unread keys by pattern:
+  Keys never read, by pattern:
     diffusion_model.adaln_single.*  ×6
     diffusion_model.audio_adaln_single.*  ×6
     ... (6 more AdaLN modules)
@@ -688,11 +688,54 @@ What counts as a read: `d[k]`, `get`, `pop`, `setdefault`, `popitem`.
 Iterating keys, `len` and `in` do not. Anything that may let values
 escape unseen counts every value as read, so the rule stays silent
 rather than raise a false alarm: `items()`, `values()`, `copy()`,
-`dict(d)`, `{**d}`, `update(d)` and `mx.eval(d)`. As a result, a loader
-that reads everything with `items()` and filters afterwards is not
-caught. `safetensors.safe_open` returns a handle, not a dict, and is not
+`dict(d)`, `{**d}`, `update(d)` and `mx.eval(d)`. The next check takes
+over for the tensors that such a copy keeps. `safetensors.safe_open` returns a handle, not a dict, and is not
 tracked. Keys that are legitimately unused, such as another component's
 weights in a shared file, also show up in the warning.
+
+#### Tensors loaded but never used
+
+In ltx-2-mlx #238, the loader merged the file into a plain dict
+(`merged.update(mx.load(path))`) and only used the transformer blocks: 59
+of 7355 tensors stayed in that dict, and stage 2 ran with the projections
+of another checkpoint. For `mlx.core.load`, the sidecar also follows the
+arrays themselves, whichever dict they end up in. MLX loads lazily, so a
+tensor that is still unevaluated after a model holding other tensors of the
+same file ran was not used. At exit, `LoadedTensorsUnused` lists the tensors
+that no load of the file used, and the same rule reports them:
+
+```
+[Warning] transformer-distilled.safetensors: 59 of 7355 loaded tensor(s) were never used
+```
+
+It says nothing when in doubt: a tensor that was put in a layer counts as
+used even if that layer does not run, a file with one load released before
+any model ran is skipped, and so is a program stopped by an exception. A
+loader that filters the keys and drops the rest at once is not caught.
+Needs `mx.export_to_dot`.
+
+#### Weights that miss the layers that run
+
+Two more silent failures, with their own rules:
+
+- **`initial-weights-executed`**: MLX layers (`Linear`, `Conv*`, norms,
+  `Embedding`, and classes derived from them) ran with the `weight` or
+  `bias` their constructor created. In ltx-2-mlx #244 the upsampler's file
+  was not found, so stage 2 went through random weights and rendered a
+  mosaic. Silent when the program loads no weights file, and once it asks
+  MLX for gradients (`mx.grad`, `value_and_grad`).
+- **`unused-module-weights`**: a model was given at least 100 MiB of weights
+  and neither it nor any of its layers was called, while another instance of
+  the same class ran. In ltx-2-mlx #220 the transformer was reloaded, but the
+  code kept using the previous one.
+
+```
+[Warning] LatentUpsampler ran 36 layer(s) with their initial weights (126250624 parameters)
+[Warning] LTXModel was given 10.54 GiB of weights and never ran
+```
+
+Both need the module tracking that `SMELTR_MODULES_DISABLE=1` turns off, and
+so does the check on unused tensors.
 
 ### Dispatch origins
 

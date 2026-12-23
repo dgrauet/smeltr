@@ -371,6 +371,42 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_path: Option<String>,
     },
+    /// Layers ran with the weights their constructor created although the
+    /// program loads weights from files: one event per outermost module call.
+    InitialWeightsExecuted {
+        /// Class of the outermost module of the call.
+        root_class: String,
+        layers: Vec<InitialLayers>,
+    },
+    /// A module received weights and was released, or still there at exit,
+    /// without having run, while another instance of its class did.
+    ModuleWeightsUnused {
+        class_name: String,
+        bytes: u64,
+        t_loaded_ns: u64,
+    },
+    /// Tensors of a file that no forward pass used, in any of its loads,
+    /// although a model holding other tensors of that file ran.
+    LoadedTensorsUnused {
+        path: String,
+        tensor_count: u64,
+        unused_count: u64,
+        /// Capped by the sidecar (`unused_count` is the full count).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unused_keys: Vec<String>,
+        /// See `ModelUnload::requested_path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_path: Option<String>,
+    },
+}
+
+/// Layers of one class that ran with their initial weights.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialLayers {
+    pub class_name: String,
+    pub instances: u64,
+    /// Parameters left at their initial value, all instances together.
+    pub params: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

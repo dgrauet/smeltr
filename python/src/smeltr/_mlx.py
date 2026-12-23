@@ -9,6 +9,7 @@ import threading
 import weakref
 from typing import Any
 
+from smeltr import _weights
 from smeltr._api import _detect_mlx_version, _emit, _require_attached  # type: ignore
 
 # array_id -> (size_bytes, dtype, shape, stream)
@@ -399,6 +400,7 @@ def decorate_eval() -> None:
             mark_read_in_place(args)
         except Exception:
             pass
+        _weights.on_eval_start()
         start = _time.monotonic_ns()
         try:
             return original(*args, **kwargs)
@@ -419,6 +421,7 @@ def decorate_eval() -> None:
                 )
             except Exception:
                 pass
+            _weights.on_eval_end()
 
     wrapped._smeltr_wrapped = True  # type: ignore[attr-defined]
     wrapped._smeltr_original = original  # type: ignore[attr-defined]

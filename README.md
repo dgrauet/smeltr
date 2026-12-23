@@ -63,6 +63,9 @@ It also auto-tracks every `safetensors.safe_open` / `mlx.core.load` call as
 a `ModelLoad` event — surfaces "model loaded twice" bugs in the TUI (key `M`),
 in `smeltr analyze` (rule `duplicate-model-load`), in chrome-trace
 (swim lane + per-model counter), and via MCP (`get_model_loads`).
+`smeltr analyze` also reports weights that miss their target without an error:
+tensors never read or never used, layers that ran with their initial random
+weights, and models loaded but never run.
 See [`docs/usage.md`](docs/usage.md) and the
 [migration guide](docs/migration-from-bespoke-profilers.md) for moving off
 bespoke profilers.

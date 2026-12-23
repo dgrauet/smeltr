@@ -11,6 +11,7 @@ import os
 import threading
 from typing import Any
 
+from smeltr import _weights
 from smeltr._api import _emit as _api_emit
 from smeltr._log import warning
 
@@ -23,6 +24,8 @@ _install_lock = threading.Lock()
 
 # Track which classes have been wrapped so we can uninstall cleanly.
 _wrapped_classes: list[type] = []
+# Everything else that was replaced: (owner, attribute, original, wrapper).
+_patched: list[tuple[Any, str, Any, Any]] = []
 # Dedicated lock for _wrapped_classes mutations (avoids reentrant deadlock with
 # _install_lock, which is held for the full duration of install()).
 _wrapped_classes_lock = threading.RLock()
@@ -93,7 +96,7 @@ def _coerce_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """
     out: dict[str, Any] = {}
     for k, v in fields.items():
-        if isinstance(v, (bool, int, float, str)):
+        if isinstance(v, bool | int | float | str):
             out[k] = v
             continue
         try:
@@ -144,6 +147,7 @@ def _enter_module(module: Any) -> int | None:
             return None
         cid = _push(_qualname_for(module), type(module).__name__, id_of=obj_id)
         stack[-1]["obj_id"] = obj_id
+        _weights.on_module_enter(module)
         return cid
     except Exception:
         return None
@@ -156,10 +160,12 @@ def _exit_module(cid: int | None) -> None:
         _pop(cid)
     except Exception:
         pass
+    _weights.on_module_exit()
 
 
 def _wrap_class(cls: type) -> None:
-    """Wrap a single nn.Module subclass's __call__ in place."""
+    """Wrap a single nn.Module subclass's __call__ and __init__ in place."""
+    _wrap_init(cls)
     original = cls.__dict__.get("__call__")
     if original is None:
         return
@@ -182,6 +188,61 @@ def _wrap_class(cls: type) -> None:
     cls.__call__ = wrapped  # type: ignore[assignment]
     with _wrapped_classes_lock:
         _wrapped_classes.append(cls)
+
+
+def _wrap_init(cls: type) -> None:
+    original = cls.__dict__.get("__init__")
+    if original is None or getattr(original, "_smeltr_wrapped", False):
+        return
+
+    @functools.wraps(original)
+    def wrapped(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        _weights.on_module_init(self)
+
+    wrapped._smeltr_wrapped = True  # type: ignore[attr-defined]
+    _patch(cls, "__init__", original, wrapped)
+
+
+def _wrap_update(base: type) -> None:
+    """`Module.update`: every way of loading weights in bulk goes through it."""
+    original = base.__dict__.get("update")
+    if original is None:
+        return
+
+    @functools.wraps(original)
+    def wrapped(self, parameters, *args, **kwargs):
+        out = original(self, parameters, *args, **kwargs)
+        _weights.on_module_update(self, parameters)
+        return out
+
+    wrapped._smeltr_wrapped = True  # type: ignore[attr-defined]
+    _patch(base, "update", original, wrapped)
+
+
+def _wrap_gradients() -> None:
+    """`nn.value_and_grad` calls `mx.value_and_grad`."""
+    import mlx.core as mx
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        def wrapped(*args, **kwargs):
+            _weights.on_training()
+            return original(*args, **kwargs)
+
+        wrapped._smeltr_wrapped = True  # type: ignore[attr-defined]
+        return wrapped
+
+    for name in ("grad", "value_and_grad"):
+        original = getattr(mx, name, None)
+        if original is not None:
+            _patch(mx, name, original, wrap(original))
+
+
+def _patch(owner: Any, name: str, original: Any, wrapped: Any) -> None:
+    setattr(owner, name, wrapped)
+    with _wrapped_classes_lock:
+        _patched.append((owner, name, original, wrapped))
 
 
 def _wrap_all_existing(base: type) -> None:
@@ -218,6 +279,8 @@ def install() -> None:
         # stay non-callable, and one inheriting a wrapped __call__ is already
         # tracked through it. Wrap it only if a future MLX adds one.
         _wrap_class(nn.Module)
+        _wrap_update(nn.Module)
+        _wrap_gradients()
 
         _installed = True
 
@@ -255,6 +318,12 @@ def uninstall() -> None:
         with _wrapped_classes_lock:
             to_restore = list(_wrapped_classes)
             _wrapped_classes = []
+            patched = list(_patched)
+            _patched.clear()
+
+        for owner, name, original, wrapper in patched:
+            if vars(owner).get(name) is wrapper:
+                setattr(owner, name, original)
 
         # Restore all wrapped classes.
         for cls in to_restore:
