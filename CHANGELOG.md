@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.0](https://github.com/dgrauet/smeltr/compare/v0.33.0...v0.34.0) (2026-12-23)
+
+
+### Features
+
+* report weights that never reach the layers that run, name GPU errors correctly ([#343](https://github.com/dgrauet/smeltr/issues/343)) ([71c1f33](https://github.com/dgrauet/smeltr/commit/71c1f33d1c3d8df1d30f205c9b7c75fa834aba44))
+
 ## [0.33.0](https://github.com/dgrauet/smeltr/compare/v0.32.0...v0.33.0) (2026-12-16)
 
 
