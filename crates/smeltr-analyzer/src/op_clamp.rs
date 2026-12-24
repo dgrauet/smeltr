@@ -86,7 +86,7 @@ impl OpClampState {
             Payload::MetalCbOps { cb_id, ops } => {
                 let window = self.window_for_cb.remove(cb_id)?;
                 let sum: u64 = ops.iter().map(|o| o.gpu_ns).sum();
-                (sum > window).then(|| window as f64 / sum as f64)
+                (sum > window).then_some(window as f64 / sum as f64)
             }
             _ => None,
         }
