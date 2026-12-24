@@ -194,3 +194,11 @@ local gate before pushing and push a pull request once it is ready, not every co
 They run on pull requests that change code, and with the full matrix on release PRs,
 weekly and on demand (`gh workflow run CI`); they are skipped on draft PRs, docs-only
 changes and pushes to `main`. Policy: `.github/scripts/ci-plan.sh`.
+
+The repository owner can replace the macOS jobs of a pull request by a local run: when the
+head commit carries a successful `local/macos (default)` status from the owner's account,
+the plan job skips them. The status comes from [mac-gate](https://github.com/dgrauet/mac-gate),
+run before pushing, and is tied to the commit: each new push needs a new run. Contributors
+have nothing to do: without the status, the macOS jobs run as usual. The weekly run always
+uses GitHub's runners. Its VM has fewer preinstalled tools than the runner, so a macOS job
+installs every tool it needs: a test that skips itself without the tool would pass unnoticed.
