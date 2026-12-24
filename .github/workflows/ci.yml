@@ -21,6 +21,9 @@ jobs:
   # locally before pushing).
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read  # the owner's local macOS runs
     outputs:
       run_tests: ${{ steps.plan.outputs.run_tests }}
       pythons: ${{ steps.plan.outputs.pythons }}
@@ -35,6 +38,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.head_ref }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/ci-plan.sh
 
   rust:
@@ -48,6 +54,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
@@ -97,6 +104,13 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
+      # The e2e tests build the daemon and skip themselves without cargo, so don't
+      # rely on the runner having it preinstalled.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
+        with:
+          toolchain: stable
+
       - name: Install Python
         run: uv python install $(cat .python-version)
 
@@ -105,8 +119,8 @@ jobs:
         run: |
           uv venv .venv
           # mlx, not just dev: without it pytest.importorskip silently skipped
-          # the op-breakdown e2e test on every run (#226). The macos-15 runner
-          # has cargo and a working Metal device, so it executes for real.
+          # the op-breakdown e2e test on every run (#226). With cargo and the
+          # working Metal device of macos-15, it executes for real.
           uv pip install --python .venv/bin/python -e '.[mlx,dev]'
 
       - name: ruff lint
