@@ -27,7 +27,7 @@ See **[`docs/usage.md`](docs/usage.md)** for the user-facing guide (architecture
 - Rust 1.88+ (pinned via `rust-toolchain.toml`).
 - Xcode Command Line Tools (`xcode-select --install`) — the `metal-hook`
   ObjC++ dylib is compiled via `make`/clang during `cargo build`.
-- Python 3.10+ if you want the optional MLX sidecar (`pip install -e 'python/[mlx,dev]'`).
+- Python 3.11+ if you want the optional MLX sidecar (`pip install -e 'python/[mlx,dev]'`).
 
 ## Quick start
 

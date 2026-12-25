@@ -7,7 +7,7 @@ name = "smeltr"
 version = "0.34.0"
 description = "Python sidecar for the smeltr Metal/MLX observability tool."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "smeltr authors" }]
 dependencies = [
@@ -39,7 +39,7 @@ timeout = 10
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 src = ["src"]
 
 [tool.ruff.lint]
@@ -53,7 +53,7 @@ ignore = [
 
 [tool.ty.environment]
 python = ".venv"
-python-version = "3.10"
+python-version = "3.11"
 
 [tool.ty.src]
 include = ["src"]

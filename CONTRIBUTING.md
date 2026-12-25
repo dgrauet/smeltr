@@ -6,7 +6,7 @@ Thanks for your interest. Issues, bug reports, and PRs are welcome.
 
 - macOS 14+ on Apple Silicon (M1/M2/M3/…). The Metal hook and most probes are macOS-specific.
 - Rust 1.88+ — pinned via `rust-toolchain.toml`, installed automatically by `rustup`.
-- Python 3.10+ if you touch the sidecar (`python/`). MLX is an optional extra and only works on Apple Silicon.
+- Python 3.11+ if you touch the sidecar (`python/`). MLX is an optional extra and only works on Apple Silicon.
 
 If you're on Linux/Windows you can still review code and open issues, but you can't run the test suite end-to-end.
 
