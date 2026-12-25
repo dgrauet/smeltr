@@ -159,8 +159,8 @@ fn main() {
     let mixed = std::env::var("SMELTR_HARNESS_MIXED").as_deref() == Ok("1");
     // SMELTR_HARNESS_ALTERNATE=1: even iterations run the compute-bound
     // `busy_kernel`, odd ones the light kernel, so an encoder that read
-    // another encoder's timestamps shows up as a light kernel with a heavy
-    // duration (#315: sample slots shared in a pool).
+    // another encoder's timestamps reports a duration that is not its own
+    // command buffer's (#315: sample slots shared in a pool).
     let alternate = std::env::var("SMELTR_HARNESS_ALTERNATE").as_deref() == Ok("1");
     let loop_pso = if heavy || alternate {
         let busy_src = r#"
@@ -191,6 +191,9 @@ fn main() {
         pso.clone()
     };
     let mut last_cb = None;
+    // Alternate mode keeps its command buffers alive, so that their addresses
+    // (the hook's `cb_id`) stay unique until their GPU times are printed.
+    let mut alternated = Vec::new();
     for i in 0..iters {
         let cb = queue.commandBuffer().expect("command buffer");
         let encoder = cb
@@ -209,6 +212,9 @@ fn main() {
         }
         encoder.endEncoding();
         cb.commit();
+        if alternate {
+            alternated.push(cb.clone());
+        }
         if no_wait {
             last_cb = Some(cb);
         } else {
@@ -220,6 +226,16 @@ fn main() {
     }
     if let Some(cb) = last_cb {
         cb.waitUntilCompleted();
+    }
+    // Metal's own GPU time of each command buffer (one encoder each), as a
+    // reference for the encoder time the hook samples. The first column is
+    // the hook's `cb_id`.
+    for cb in &alternated {
+        println!(
+            "cb_gpu_ns {} {:.0}",
+            objc2::rc::Retained::as_ptr(cb).cast::<()>() as usize,
+            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e9
+        );
     }
 
     // Let the hook flush completion handlers before exit.

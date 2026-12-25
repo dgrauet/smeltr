@@ -9,6 +9,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -20,11 +21,20 @@ fn dylib_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metal-hook/build/libmetal_hook.dylib")
 }
 
-/// Runs `encoders` loop encoders under the hook and returns every recorded op,
-/// the hook's stderr, and whether stage sampling ran. The tests are serial:
-/// another harness's heavy kernels on the GPU stretch a light encoder's
-/// timestamps by milliseconds.
-fn run_ops(encoders: &str, extra: &[(&str, &str)]) -> (Vec<DecodedOpSample>, String, bool) {
+/// What one harness run recorded.
+struct HarnessRun {
+    /// Every op the hook wrote, with its command buffer's id.
+    ops: Vec<(u64, DecodedOpSample)>,
+    stdout: String,
+    stderr: String,
+    /// Whether stage sampling ran.
+    stage: bool,
+}
+
+/// Runs `encoders` loop encoders under the hook. The tests are serial, so
+/// that two harnesses never compete for the GPU, but other processes still
+/// do: no test here may expect a kernel to be fast.
+fn run_ops(encoders: &str, extra: &[(&str, &str)]) -> HarnessRun {
     assert!(dylib_path().exists(), "run `make -C metal-hook all` first");
     let dir = tempfile::tempdir().unwrap();
     let ring = dir.path().join("ring.bin");
@@ -43,11 +53,16 @@ fn run_ops(encoders: &str, extra: &[(&str, &str)]) -> (Vec<DecodedOpSample>, Str
     let mut ops = Vec::new();
     let mut reader = open_for_read(&ring).unwrap();
     while let Ok(Some(ev)) = reader.next() {
-        if let DecodedFrame::CbOps { ops: o, .. } = ev.frame {
-            ops.extend(o);
+        if let DecodedFrame::CbOps { cb_id, ops: o } = ev.frame {
+            ops.extend(o.into_iter().map(|op| (cb_id, op)));
         }
     }
-    (ops, stderr, stage)
+    HarnessRun {
+        ops,
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr,
+        stage,
+    }
 }
 
 /// Like `run_ops`, counting the light loop kernel's (measured, apportioned)
@@ -55,12 +70,13 @@ fn run_ops(encoders: &str, extra: &[(&str, &str)]) -> (Vec<DecodedOpSample>, Str
 /// `computeCommandEncoder`, which the hook does not sample: it is the one
 /// apportioned op of a healthy run.
 fn run(encoders: &str, extra: &[(&str, &str)]) -> (usize, usize, String, bool) {
-    let (ops, stderr, stage) = run_ops(encoders, extra);
-    let light = ops
+    let r = run_ops(encoders, extra);
+    let light = r
+        .ops
         .iter()
-        .filter(|o| o.symbol.as_deref() == Some("gemm_test_kernel"));
-    let apportioned = light.clone().filter(|o| o.apportioned_ns > 0).count();
-    (light.count() - apportioned, apportioned, stderr, stage)
+        .filter(|(_, o)| o.symbol.as_deref() == Some("gemm_test_kernel"));
+    let apportioned = light.clone().filter(|(_, o)| o.apportioned_ns > 0).count();
+    (light.count() - apportioned, apportioned, r.stderr, r.stage)
 }
 
 #[test]
@@ -148,35 +164,70 @@ fn an_exhausted_pool_falls_back_to_apportioned_time() {
     );
 }
 
-/// Each encoder reads its own slot pair. Heavy and light encoders alternate
-/// with many queued at once; had an encoder read another one's pair, some
-/// light kernel would report a heavy kernel's duration.
+/// Each encoder reads its own slot pair. Every command buffer holds one
+/// encoder, so the time sampled for the encoder must be the GPU time Metal
+/// itself reports for that command buffer (equal to one 41 ns tick on an
+/// M2 Pro). Other processes sharing the GPU stretch a 3 us kernel to
+/// milliseconds, but they stretch both figures alike; an encoder that read
+/// another one's pair reports a time its own command buffer did not take.
+/// Heavy and light encoders alternate, with many queued at once, so that
+/// neighbouring pairs hold very different times.
 #[test]
 #[serial]
 fn each_encoder_reads_its_own_slot_pair() {
-    let (ops, stderr, stage) = run_ops(
+    let r = run_ops(
         "40",
         &[
             ("SMELTR_HARNESS_ALTERNATE", "1"),
             ("SMELTR_HARNESS_NO_WAIT", "1"),
         ],
     );
-    if !stage {
+    if !r.stage {
         eprintln!("skipping: stage sampling unsupported on this device");
         return;
     }
-    let measured = |sym: &str| -> Vec<u64> {
-        ops.iter()
-            .filter(|o| o.symbol.as_deref() == Some(sym) && o.apportioned_ns == 0)
-            .map(|o| o.gpu_ns)
+    let reference: HashMap<u64, u64> = r
+        .stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("cb_gpu_ns "))
+        .map(|l| {
+            let (id, ns) = l.split_once(' ').unwrap();
+            (id.parse().unwrap(), ns.parse().unwrap())
+        })
+        .collect();
+    assert_eq!(reference.len(), 40, "{}", r.stdout);
+
+    // (sampled, reference) of every measured loop encoder of a kernel.
+    let measured = |sym: &str| -> Vec<(u64, u64)> {
+        r.ops
+            .iter()
+            .filter(|(_, o)| o.symbol.as_deref() == Some(sym) && o.apportioned_ns == 0)
+            .filter_map(|(cb, o)| Some((o.gpu_ns, *reference.get(cb)?)))
             .collect()
     };
     let (heavy, light) = (measured("busy_kernel"), measured("gemm_test_kernel"));
-    assert_eq!((heavy.len(), light.len()), (20, 20), "{stderr}");
-    let min_heavy = heavy.iter().min().unwrap();
-    let max_light = light.iter().max().unwrap();
+    assert_eq!((heavy.len(), light.len()), (20, 20), "{}", r.stderr);
+
+    // The two clocks agree to a tick; the margin covers the hook's
+    // ticks-to-ns ratio, which it calibrates over 50 ms.
+    let foreign: Vec<_> = heavy
+        .iter()
+        .chain(&light)
+        .filter(|(sampled, own)| sampled.abs_diff(*own) > 1_000 + own / 1_000)
+        .collect();
     assert!(
-        max_light * 10 < *min_heavy,
-        "a light kernel reported {max_light} ns against {min_heavy} ns for the fastest heavy one"
+        foreign.is_empty(),
+        "encoders whose sampled time is not their command buffer's, \
+         as (sampled, command buffer) ns: {foreign:?}"
+    );
+
+    // The check above only means something if neighbours differ. The median:
+    // a few light kernels may be slow on a busy GPU, not most of them.
+    let mut light_ns: Vec<u64> = light.iter().map(|(_, own)| *own).collect();
+    light_ns.sort_unstable();
+    let min_heavy = heavy.iter().map(|(_, own)| *own).min().unwrap();
+    assert!(
+        light_ns[light_ns.len() / 2] * 10 < min_heavy,
+        "light and heavy kernels take similar times: {light_ns:?} against {min_heavy} ns"
     );
 }
