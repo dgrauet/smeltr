@@ -129,6 +129,15 @@ found only by running smeltr for real. Before calling a change done:
 - **Use the build under test**, not the installed `smeltr` / MCP server, which still
   run the old binary. `smeltr record` injects the dylib **embedded in the binary**:
   rebuild `smeltr` to test a `metal-hook/` change.
+- **Stage sampling runs only on a physical Mac.** The `mac-gate` VM has no stage-boundary
+  counter sampling: 8 tests of `smeltr-metal-harness` (all of `sample_buffer_pool.rs` and
+  `stage_backoff.rs`, `one_kernel_per_encoder_is_measured`) return early there and count as
+  passed. For a change to the sampling code of `metal-hook/`, run
+  `cargo test -p smeltr-metal-harness -- --nocapture` on the Mac and check that no line says
+  `skipping`.
+- **No test may expect a GPU kernel to be fast.** Other processes share the GPU and stretch a
+  3 us kernel to milliseconds. Compare the hook's time with `GPUEndTime - GPUStartTime` of the
+  same command buffer instead.
 - **An issue's framing is a hypothesis.** Reproduce the behaviour and look at the data
   already recorded before implementing; three times out of three the reality was
   worse than the title. Report the measured fact and the gap in the PR.
