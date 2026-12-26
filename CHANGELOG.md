@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.35.0](https://github.com/dgrauet/smeltr/compare/v0.34.0...v0.35.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **python:** the Python sidecar no longer installs on Python 3.10. v0.34.0 is the last release that supports it.
+
+### Build System
+
+* **python:** require python 3.11 ([#347](https://github.com/dgrauet/smeltr/issues/347)) ([3889e04](https://github.com/dgrauet/smeltr/commit/3889e046aea0f92a31d1aefed83adfd26aff2ec7))
+
 ## [0.34.0](https://github.com/dgrauet/smeltr/compare/v0.33.0...v0.34.0) (2026-12-23)
 
 
